@@ -206,7 +206,8 @@ function render() {
     inventory: renderInventory,
     retailers: renderRetailers,
     suppliers: renderSuppliers,
-    reports: renderReports
+    reports: renderReports,
+    admin: renderAdmin
   };
   renderers[currentView]();
 }
@@ -934,6 +935,125 @@ function renderReports() {
     </div>`;
 }
 
+/* ================= Platform admin console ================= */
+
+function fmtBytes(n) {
+  if (!n) return "0 KB";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / (1024 * 1024)).toFixed(2) + " MB";
+}
+
+function renderAdmin() {
+  const el = document.getElementById("view-admin");
+  el.innerHTML = `<div class="view-title">🛡️ Admin</div><p class="empty-note">Loading…</p>`;
+  loadAdmin(el);
+}
+
+async function loadAdmin(el) {
+  let ov, auditLog;
+  try {
+    ov = await api("/admin/overview");
+    auditLog = await api("/admin/audit?limit=50");
+  } catch (e) {
+    el.innerHTML = `<div class="view-title">🛡️ Admin</div>
+      <p class="empty-note">${esc(e.message === "network" ? "Cannot reach the server" : e.message)}</p>`;
+    return;
+  }
+  const s = ov.stats;
+
+  const shopRows = ov.shops.map(u => {
+    const badges = [
+      u.isAdmin ? `<span class="badge">ADMIN</span>` : "",
+      u.suspended ? `<span class="badge red">SUSPENDED</span>` : "",
+      u.emailVerified ? "" : `<span class="badge amber">unverified</span>`,
+      u.twofaEnabled ? `<span class="badge gray">2FA</span>` : ""
+    ].join(" ");
+    const activity = u.dataUpdated
+      ? `last active ${fmtDate(u.dataUpdated)} · ${u.products} products · ${u.sales} sales · ${fmtBytes(u.dataBytes)}`
+      : "no data yet";
+    const act = (a, lbl, cls) =>
+      `<button class="btn small ${cls || "secondary"}" data-action="admin-act" data-arg="${u.id}" data-arg2="${a}">${lbl}</button>`;
+    const actions = u.isAdmin && u.id === currentUser.id ? `<span class="small muted">(you)</span>` : [
+      u.suspended ? act("unsuspend", "Unsuspend") : act("suspend", "Suspend"),
+      u.emailVerified ? "" : act("verify", "Mark verified"),
+      u.twofaEnabled ? act("reset-2fa", "Reset 2FA") : "",
+      act("send-reset", "Send reset link"),
+      act("delete", "Delete", "danger")
+    ].join(" ");
+    return `<div class="list-item">
+      <div class="li-main">
+        <div class="li-title">${esc(u.shopName)} ${badges}</div>
+        <div class="li-sub">${esc(u.email)} · joined ${fmtDate(u.createdAt)} · ${esc(activity)}</div>
+        <div class="btn-row" style="margin:8px 0 0">${actions}</div>
+      </div>
+    </div>`;
+  }).join("");
+
+  const auditRows = auditLog.events.map(ev =>
+    `<div class="list-item">
+      <div class="li-main">
+        <div class="li-title">${esc(ev.event)}</div>
+        <div class="li-sub">${fmtDateTime(ev.ts)} · ${esc(ev.email || "u" + (ev.user_id || "?"))} · ${esc(ev.ip || "")}</div>
+      </div>
+    </div>`).join("");
+
+  const backupRows = ov.backups.slice(0, 5).map(b =>
+    `<div class="list-item">
+      <div class="li-main"><div class="li-title">${esc(b.file)}</div></div>
+      <div class="li-right"><span class="li-sub">${fmtBytes(b.bytes)}</span></div>
+    </div>`).join("");
+
+  el.innerHTML = `
+    <div class="view-title">🛡️ Admin</div>
+    <div class="stat-grid">
+      <div class="stat"><div class="stat-label">Shops</div><div class="stat-value">${s.shops}</div>
+        <div class="stat-sub">${s.newLast7d} new this week</div></div>
+      <div class="stat good"><div class="stat-label">Active (7 days)</div><div class="stat-value">${s.activeLast7d}</div>
+        <div class="stat-sub">${s.signedInNow} signed in now</div></div>
+      <div class="stat ${s.suspended ? "bad" : ""}"><div class="stat-label">Suspended</div><div class="stat-value">${s.suspended}</div></div>
+      <div class="stat"><div class="stat-label">Verified</div><div class="stat-value">${s.verified}/${s.shops}</div></div>
+      <div class="stat"><div class="stat-label">Data stored</div><div class="stat-value">${fmtBytes(s.storageBytes)}</div></div>
+    </div>
+    <div class="card">
+      <h3>Shops</h3>
+      ${shopRows || `<p class="empty-note">No shops yet</p>`}
+    </div>
+    <div class="card">
+      <h3>Backups</h3>
+      <div class="btn-row"><button class="btn small" data-action="admin-backup">💾 Backup now</button></div>
+      ${backupRows || `<p class="empty-note">No backups yet</p>`}
+    </div>
+    <div class="card">
+      <h3>Audit log (latest 50)</h3>
+      ${auditRows || `<p class="empty-note">Nothing logged yet</p>`}
+    </div>`;
+}
+
+async function adminAction(id, act) {
+  const confirms = {
+    suspend: "Suspend this shop? They will be signed out everywhere and unable to sign in.",
+    delete: "Permanently DELETE this shop and ALL of its data? This cannot be undone."
+  };
+  if (confirms[act] && !window.confirm(confirms[act])) return;
+  try {
+    await api(`/admin/shops/${id}/${act}`, "POST", {});
+    toast("Done");
+  } catch (e) {
+    toast(e.message === "network" ? "Cannot reach the server" : e.message);
+  }
+  renderAdmin();
+}
+
+async function adminBackup() {
+  try {
+    const r = await api("/admin/backup", "POST", {});
+    toast("Backup written: " + r.file);
+  } catch (e) {
+    toast(e.message === "network" ? "Cannot reach the server" : e.message);
+  }
+  renderAdmin();
+}
+
 /* ================= Account & security settings ================= */
 
 function twofaSettingsHTML() {
@@ -1073,6 +1193,7 @@ async function onSignedIn(user) {
   document.body.classList.remove("unauthed");
   document.getElementById("auth-screen").classList.add("hidden");
   document.getElementById("header-shop").textContent = user.shopName;
+  document.getElementById("nav-admin").classList.toggle("hidden", !user.isAdmin);
   authError("");
   showView("dashboard");
 }
@@ -1218,7 +1339,9 @@ const ACTIONS = {
   "resend-verification": () => resendVerification(),
   "start-2fa": () => startTwofaSetup(),
   "confirm-2fa": () => confirmTwofa(),
-  "disable-2fa": () => disableTwofa()
+  "disable-2fa": () => disableTwofa(),
+  "admin-act": el => adminAction(el.dataset.arg, el.dataset.arg2),
+  "admin-backup": () => adminBackup()
 };
 
 document.addEventListener("click", (e) => {

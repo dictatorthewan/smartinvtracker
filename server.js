@@ -34,7 +34,24 @@ const express = require("express");
 const Database = require("better-sqlite3");
 const bcrypt = require("bcryptjs");
 
+// Load .env if present (simple KEY=VALUE lines; real env vars take precedence)
+(function loadEnv() {
+  try {
+    const txt = fs.readFileSync(path.join(__dirname, ".env"), "utf8");
+    for (const line of txt.split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+      if (m && !(m[1] in process.env)) process.env[m[1]] = m[2].replace(/^["']|["']$/g, "");
+    }
+  } catch (e) { /* no .env file — fine */ }
+})();
+
 const PORT = parseInt(process.env.PORT || "8123", 10);
+
+/* Platform administrators: comma-separated emails set via environment.
+   Admin status is derived from this list on every request — there is no
+   database flag and no endpoint that can grant it. */
+const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || "")
+  .split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
 const PROD = process.env.NODE_ENV === "production";
 const APP_URL = process.env.APP_URL || `http://localhost:${PORT}`;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;   // 30 days
@@ -63,6 +80,7 @@ db.exec(`
     email_verified INTEGER NOT NULL DEFAULT 0,
     totp_secret    TEXT,
     totp_enabled   INTEGER NOT NULL DEFAULT 0,
+    suspended      INTEGER NOT NULL DEFAULT 0,
     created_at     INTEGER NOT NULL
   );
   CREATE TABLE IF NOT EXISTS sessions (
@@ -101,7 +119,7 @@ db.exec(`
   );
 `);
 // Migrations for databases created before these columns existed
-for (const col of ["email_verified INTEGER NOT NULL DEFAULT 0", "totp_secret TEXT", "totp_enabled INTEGER NOT NULL DEFAULT 0"]) {
+for (const col of ["email_verified INTEGER NOT NULL DEFAULT 0", "totp_secret TEXT", "totp_enabled INTEGER NOT NULL DEFAULT 0", "suspended INTEGER NOT NULL DEFAULT 0"]) {
   try { db.exec(`ALTER TABLE users ADD COLUMN ${col}`); } catch (e) { /* already present */ }
 }
 
@@ -130,6 +148,16 @@ const stmts = {
   useRecovery: db.prepare("UPDATE recovery_codes SET used = 1 WHERE id = ?"),
   deleteRecovery: db.prepare("DELETE FROM recovery_codes WHERE user_id = ?"),
   insertAudit: db.prepare("INSERT INTO audit_log (ts, user_id, email, event, ip) VALUES (?, ?, ?, ?, ?)"),
+  setSuspended: db.prepare("UPDATE users SET suspended = ? WHERE id = ?"),
+  deleteUser: db.prepare("DELETE FROM users WHERE id = ?"),
+  listShops: db.prepare(`SELECT u.id, u.email, u.shop_name, u.email_verified, u.totp_enabled, u.suspended, u.created_at,
+      d.updated_at AS data_updated, length(d.blob) AS data_bytes,
+      json_array_length(d.blob, '$.products') AS products,
+      json_array_length(d.blob, '$.sales') AS sales
+    FROM users u LEFT JOIN shop_data d ON d.user_id = u.id
+    ORDER BY u.created_at DESC`),
+  countActiveSessions: db.prepare("SELECT COUNT(DISTINCT user_id) AS n FROM sessions WHERE expires_at > ?"),
+  auditRecent: db.prepare("SELECT ts, user_id, email, event, ip FROM audit_log ORDER BY id DESC LIMIT ?"),
   getBlob: db.prepare("SELECT blob, updated_at FROM shop_data WHERE user_id = ?"),
   upsertBlob: db.prepare(`INSERT INTO shop_data (user_id, blob, updated_at) VALUES (?, ?, ?)
                           ON CONFLICT(user_id) DO UPDATE SET blob = excluded.blob, updated_at = excluded.updated_at`)
@@ -157,9 +185,20 @@ async function runBackup() {
     const files = fs.readdirSync(BACKUP_DIR).filter(f => f.startsWith("shoptrack-") && f.endsWith(".db")).sort();
     while (files.length > BACKUP_KEEP) fs.unlinkSync(path.join(BACKUP_DIR, files.shift()));
     console.log(new Date().toISOString(), "backup written:", path.basename(file));
+    return path.basename(file);
   } catch (e) {
     console.error(new Date().toISOString(), "backup failed:", e.message);
+    return null;
   }
+}
+
+function listBackups() {
+  try {
+    return fs.readdirSync(BACKUP_DIR)
+      .filter(f => f.startsWith("shoptrack-") && f.endsWith(".db"))
+      .sort().reverse()
+      .map(f => ({ file: f, bytes: fs.statSync(path.join(BACKUP_DIR, f)).size }));
+  } catch (e) { return []; }
 }
 runBackup();
 setInterval(runBackup, BACKUP_INTERVAL_MS).unref();
@@ -394,6 +433,11 @@ function requireAuth(req, res, next) {
   if (!cur) return res.status(401).json({ error: "Not signed in" });
   const user = stmts.userById.get(cur.sess.user_id);
   if (!user) return res.status(401).json({ error: "Not signed in" });
+  if (user.suspended) {
+    stmts.deleteUserSessions.run(user.id);
+    clearSessionCookie(res);
+    return res.status(403).json({ error: "This account has been suspended" });
+  }
   // Sliding renewal
   if (cur.sess.expires_at - Date.now() < SESSION_RENEW_MS) {
     const newExpiry = Date.now() + SESSION_TTL_MS;
@@ -410,10 +454,13 @@ function startSession(res, userId) {
   setSessionCookie(res, token, SESSION_TTL_MS);
 }
 
+function isAdminUser(u) { return ADMIN_EMAILS.includes(u.email); }
+
 function publicUser(u) {
   return {
     id: u.id, email: u.email, shopName: u.shop_name,
-    emailVerified: !!u.email_verified, twofaEnabled: !!u.totp_enabled
+    emailVerified: !!u.email_verified, twofaEnabled: !!u.totp_enabled,
+    isAdmin: isAdminUser(u)
   };
 }
 
@@ -471,6 +518,10 @@ app.post("/api/login", authLimiter, (req, res) => {
     audit("login_fail", req, user ? user.id : null, email);
     return res.status(401).json({ error: "Invalid email or password" });
   }
+  if (user.suspended) {
+    audit("login_suspended", req, user.id, email);
+    return res.status(403).json({ error: "This account has been suspended" });
+  }
   if (user.totp_enabled) {
     const pending = issueToken(user.id, "twofa", TWOFA_PENDING_TTL_MS);
     audit("login_2fa_challenge", req, user.id, email);
@@ -489,6 +540,7 @@ app.post("/api/login/2fa", authLimiter, (req, res) => {
   if (!row) return res.status(401).json({ error: "Sign-in expired — start again" });
   const user = stmts.userById.get(row.user_id);
   if (!user || !user.totp_enabled) return res.status(401).json({ error: "Sign-in expired — start again" });
+  if (user.suspended) return res.status(403).json({ error: "This account has been suspended" });
 
   let valid = totpVerify(user.totp_secret, code);
   if (!valid && /^[a-z0-9-]{10,14}$/i.test(code)) {
@@ -618,6 +670,113 @@ app.post("/api/2fa/disable", requireAuth, authLimiter, (req, res) => {
   stmts.deleteRecovery.run(req.user.id);
   audit("2fa_disabled", req, req.user.id, req.user.email);
   res.json({ ok: true });
+});
+
+/* ---------------- Platform admin (superadmin console) ----------------
+   Admin status comes only from the ADMIN_EMAILS environment variable and is
+   re-checked on every request. Admin actions never expose a shop's business
+   ledger — only account metadata — and every action is audit-logged. */
+
+function requireAdmin(req, res, next) {
+  requireAuth(req, res, () => {
+    if (!isAdminUser(req.user)) return res.status(403).json({ error: "Forbidden" });
+    next();
+  });
+}
+
+function adminTarget(req, res) {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id)) { res.status(400).json({ error: "Bad id" }); return null; }
+  const target = stmts.userById.get(id);
+  if (!target) { res.status(404).json({ error: "No such shop" }); return null; }
+  return target;
+}
+
+app.get("/api/admin/overview", requireAdmin, (req, res) => {
+  const now = Date.now();
+  const shops = stmts.listShops.all().map(s => ({
+    id: s.id, email: s.email, shopName: s.shop_name,
+    emailVerified: !!s.email_verified, twofaEnabled: !!s.totp_enabled,
+    suspended: !!s.suspended, isAdmin: ADMIN_EMAILS.includes(s.email),
+    createdAt: s.created_at, dataUpdated: s.data_updated,
+    dataBytes: s.data_bytes || 0, products: s.products || 0, sales: s.sales || 0
+  }));
+  res.json({
+    stats: {
+      shops: shops.length,
+      verified: shops.filter(s => s.emailVerified).length,
+      suspended: shops.filter(s => s.suspended).length,
+      newLast7d: shops.filter(s => s.createdAt > now - 7 * 86400000).length,
+      activeLast7d: shops.filter(s => s.dataUpdated && s.dataUpdated > now - 7 * 86400000).length,
+      signedInNow: stmts.countActiveSessions.get(now).n,
+      storageBytes: shops.reduce((t, s) => t + s.dataBytes, 0)
+    },
+    shops,
+    backups: listBackups()
+  });
+});
+
+app.get("/api/admin/audit", requireAdmin, (req, res) => {
+  const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
+  res.json({ events: stmts.auditRecent.all(limit) });
+});
+
+app.post("/api/admin/shops/:id/suspend", requireAdmin, (req, res) => {
+  const t = adminTarget(req, res); if (!t) return;
+  if (t.id === req.user.id) return res.status(400).json({ error: "You can't suspend your own admin account" });
+  stmts.setSuspended.run(1, t.id);
+  stmts.deleteUserSessions.run(t.id); // sign them out everywhere immediately
+  audit("admin_suspend", req, req.user.id, t.email);
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/shops/:id/unsuspend", requireAdmin, (req, res) => {
+  const t = adminTarget(req, res); if (!t) return;
+  stmts.setSuspended.run(0, t.id);
+  audit("admin_unsuspend", req, req.user.id, t.email);
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/shops/:id/verify", requireAdmin, (req, res) => {
+  const t = adminTarget(req, res); if (!t) return;
+  stmts.setVerified.run(t.id);
+  audit("admin_verify_email", req, req.user.id, t.email);
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/shops/:id/reset-2fa", requireAdmin, (req, res) => {
+  const t = adminTarget(req, res); if (!t) return;
+  stmts.disableTotp.run(t.id);
+  stmts.deleteRecovery.run(t.id);
+  audit("admin_reset_2fa", req, req.user.id, t.email);
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/shops/:id/send-reset", requireAdmin, emailLimiter, (req, res) => {
+  const t = adminTarget(req, res); if (!t) return;
+  const token = issueToken(t.id, "reset", RESET_TTL_MS);
+  const link = `${APP_URL}/?reset=${token}`;
+  sendMail(t.email, "Reset your ShopTrack password",
+    `Hello ${t.shop_name},\n\nA password reset was requested for your account:\n${link}\n\n` +
+    `The link is valid for 1 hour and can be used once.`)
+    .catch(err => console.error("reset mail failed:", err.message));
+  audit("admin_send_reset", req, req.user.id, t.email);
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/shops/:id/delete", requireAdmin, (req, res) => {
+  const t = adminTarget(req, res); if (!t) return;
+  if (t.id === req.user.id) return res.status(400).json({ error: "You can't delete your own admin account" });
+  stmts.deleteUser.run(t.id); // sessions, data, tokens, recovery codes cascade
+  audit("admin_delete_shop", req, req.user.id, t.email);
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/backup", requireAdmin, async (req, res) => {
+  const file = await runBackup();
+  audit("admin_backup", req, req.user.id, req.user.email);
+  if (!file) return res.status(500).json({ error: "Backup failed — check server logs" });
+  res.json({ ok: true, file });
 });
 
 /* ---------------- Shop data (per-tenant) ---------------- */

@@ -81,6 +81,23 @@ never entered directly.
   gitignored; no stack traces or internals in client-facing errors;
   `x-powered-by` disabled; service worker never caches API responses.
 
+## Superadmin console
+
+Accounts listed in the `ADMIN_EMAILS` environment variable (comma-separated)
+get an extra **Admin** tab: platform stats (shops, activity, storage), the
+full shop list with per-shop actions (suspend/unsuspend, mark email verified,
+reset a locked-out user's 2FA, send a password-reset link, delete a shop and
+all its data), manual backups, and the audit log.
+
+Admin design notes:
+- Admin status is derived from `ADMIN_EMAILS` on every request — there is no
+  database flag and no endpoint that can grant it.
+- Admins see shop **metadata** only (counts, sizes, activity) — never a shop's
+  business ledger.
+- Suspending signs the shop out everywhere immediately; deleting cascades all
+  of the shop's data. Admins cannot suspend or delete their own account.
+- Every admin action is written to the audit log with IP.
+
 ## Deploying to production
 
 1. Set `NODE_ENV=production` (enables HTTPS redirect, HSTS, Secure cookies,
