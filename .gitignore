@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# Runtime data — never commit user data or databases
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# OS / editor noise
+Thumbs.db
+.DS_Store

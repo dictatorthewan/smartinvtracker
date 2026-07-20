@@ -1,0 +1,20 @@
+{
+  "name": "shoptrack",
+  "version": "1.0.0",
+  "description": "Inventory & sales management SaaS for small wholesale businesses in Ghana",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "better-sqlite3": "^11.10.0",
+    "express": "^4.21.2",
+    "nodemailer": "^9.0.3"
+  }
+}

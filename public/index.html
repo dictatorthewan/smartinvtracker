@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>ShopTrack — Inventory & Sales</title>
+<meta name="theme-color" content="#0e7a5f">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body class="unauthed">
+<div id="auth-screen" class="auth-screen hidden">
+  <div class="auth-card">
+    <div class="auth-logo">🧾 ShopTrack</div>
+    <p class="auth-tag">Inventory &amp; sales for your shop</p>
+    <div id="auth-error" class="auth-error hidden"></div>
+
+    <form id="login-form" autocomplete="on">
+      <div class="field"><label for="login-email">Email</label>
+        <input id="login-email" type="email" autocomplete="email" required></div>
+      <div class="field"><label for="login-password">Password</label>
+        <input id="login-password" type="password" autocomplete="current-password" required></div>
+      <button class="btn block" type="submit">Sign in</button>
+      <p class="auth-switch"><a href="#" data-auth="forgot">Forgot password?</a></p>
+      <p class="auth-switch">New here? <a href="#" data-auth="register">Create your shop account</a></p>
+    </form>
+
+    <form id="register-form" class="hidden" autocomplete="on">
+      <div class="field"><label for="reg-shop">Shop name</label>
+        <input id="reg-shop" maxlength="80" placeholder="e.g. Kojo's Beverages" required></div>
+      <div class="field"><label for="reg-email">Email</label>
+        <input id="reg-email" type="email" autocomplete="email" required></div>
+      <div class="field"><label for="reg-password">Password (min 8 characters)</label>
+        <input id="reg-password" type="password" autocomplete="new-password" minlength="8" maxlength="100" required></div>
+      <button class="btn block" type="submit">Create account</button>
+      <p class="auth-switch">Already have an account? <a href="#" data-auth="login">Sign in</a></p>
+    </form>
+
+    <form id="forgot-form" class="hidden" autocomplete="on">
+      <p class="auth-note">Enter your account email and we'll send you a reset link.</p>
+      <div class="field"><label for="forgot-email">Email</label>
+        <input id="forgot-email" type="email" autocomplete="email" required></div>
+      <button class="btn block" type="submit">Send reset link</button>
+      <p class="auth-switch"><a href="#" data-auth="login">Back to sign in</a></p>
+    </form>
+
+    <form id="reset-form" class="hidden">
+      <p class="auth-note">Choose a new password for your account.</p>
+      <div class="field"><label for="reset-password">New password (min 8 characters)</label>
+        <input id="reset-password" type="password" autocomplete="new-password" minlength="8" maxlength="100" required></div>
+      <button class="btn block" type="submit">Set new password</button>
+      <p class="auth-switch"><a href="#" data-auth="login">Back to sign in</a></p>
+    </form>
+
+    <form id="twofa-form" class="hidden">
+      <p class="auth-note">Enter the 6-digit code from your authenticator app, or one of your recovery codes.</p>
+      <div class="field"><label for="twofa-code">Code</label>
+        <input id="twofa-code" inputmode="numeric" autocomplete="one-time-code" maxlength="20" required></div>
+      <button class="btn block" type="submit">Verify</button>
+      <p class="auth-switch"><a href="#" data-auth="login">Back to sign in</a></p>
+    </form>
+  </div>
+</div>
+
+<header class="app-header">
+  <div class="header-inner">
+    <span class="brand">🧾 ShopTrack</span>
+    <span class="header-right">
+      <span id="header-shop"></span>
+      <button id="settings-btn" class="logout-btn" title="Account settings">⚙️</button>
+      <button id="logout-btn" class="logout-btn" title="Sign out">Sign out</button>
+    </span>
+  </div>
+</header>
+
+<main id="main">
+  <section id="view-dashboard" class="view"></section>
+  <section id="view-sales" class="view hidden"></section>
+  <section id="view-inventory" class="view hidden"></section>
+  <section id="view-retailers" class="view hidden"></section>
+  <section id="view-suppliers" class="view hidden"></section>
+  <section id="view-reports" class="view hidden"></section>
+</main>
+
+<nav class="bottom-nav">
+  <button class="nav-btn active" data-view="dashboard"><span class="nav-icon">🏠</span>Home</button>
+  <button class="nav-btn" data-view="sales"><span class="nav-icon">🛒</span>Sales</button>
+  <button class="nav-btn" data-view="inventory"><span class="nav-icon">📦</span>Stock</button>
+  <button class="nav-btn" data-view="retailers"><span class="nav-icon">🧑‍💼</span>Retailers</button>
+  <button class="nav-btn" data-view="suppliers"><span class="nav-icon">🚚</span>Suppliers</button>
+  <button class="nav-btn" data-view="reports"><span class="nav-icon">📊</span>Reports</button>
+</nav>
+
+<div id="modal-root" class="modal-root hidden">
+  <div class="modal-backdrop"></div>
+  <div class="modal-sheet" id="modal-sheet"></div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
