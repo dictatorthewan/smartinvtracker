@@ -182,7 +182,7 @@ function renderTab() {
     config: renderConfig,
     support: renderSupport,
     audit: renderAudit,
-    backups: renderBackups,
+    export: renderExport,
     system: renderSystem
   };
   loaders[currentTab]().catch(e => {
@@ -605,31 +605,21 @@ function updateAuditList() {
     ${rows || `<p class="empty-note">Nothing logged</p>`}`;
 }
 
-/* ================= Backups ================= */
+/* ================= Data export ================= */
 
-async function renderBackups() {
-  const ov = await api("/admin/overview");
-  const rows = ov.backups.map(b =>
-    `<div class="list-item">
-      <div class="li-main"><div class="li-title">${esc(b.file)}</div></div>
-      <div class="li-right"><span class="li-sub">${fmtBytes(b.bytes)}</span></div>
-    </div>`).join("");
+async function renderExport() {
+  const sys = await api("/admin/system");
+  const managed = sys.storageMode === "turso";
   content().innerHTML = `
     <div class="card">
-      <h3>Database backups</h3>
-      <div class="btn-row"><button class="btn small admin-btn" data-action="backup">💾 Backup now</button></div>
-      ${rows || `<p class="empty-note">No backups yet</p>`}
+      <h3>Data export</h3>
+      <p class="small muted">${managed
+        ? "The database runs on Turso, which handles durability and point-in-time recovery on its own infrastructure — there's no local backup file to manage here."
+        : "The database is a local file on this server's disk — remember to back it up yourself if this isn't a hosted Turso database."}</p>
+      <p class="small muted">This downloads a portability snapshot instead: every shop's business data and account
+      metadata as JSON. Passwords, TOTP secrets, and session/reset tokens are never included.</p>
+      <a class="btn small admin-btn" href="/api/admin/export">⬇️ Download data export (JSON)</a>
     </div>`;
-}
-
-async function runBackupNow() {
-  try {
-    const r = await api("/admin/backup", "POST", {});
-    toast("Backup written: " + r.file);
-  } catch (e) {
-    toast(e.message === "network" ? "Cannot reach the server" : e.message);
-  }
-  renderTab();
 }
 
 /* ================= System ================= */
@@ -647,8 +637,8 @@ async function renderSystem() {
     </div>
     <div class="card">
       <h3>Data & email</h3>
-      ${kv("Database size", fmtBytes(sys.dbBytes))}
-      ${kv("Backup interval", sys.backupIntervalHours + " h (keep " + sys.backupKeep + ")")}
+      ${kv("Database", sys.storageMode === "turso" ? `<span class="badge">Turso (remote)</span>` : `<span class="badge amber">local file</span>`)}
+      ${sys.storageMode === "turso" ? "" : kv("Database size", fmtBytes(sys.dbBytes))}
       ${kv("Email (SMTP)", sys.smtpConfigured
         ? `<span class="badge">configured</span>`
         : `<span class="badge amber">not configured — links print to server console</span>`)}
@@ -689,7 +679,6 @@ document.addEventListener("click", (e) => {
   const handler = CLICK_ACTIONS[el.dataset.action];
   if (handler) { e.preventDefault(); handler(el); return; }
   if (el.dataset.action === "shop") { e.preventDefault(); shopAction(el.dataset.id, el.dataset.act); }
-  else if (el.dataset.action === "backup") { e.preventDefault(); runBackupNow(); }
 });
 
 document.addEventListener("input", (e) => {

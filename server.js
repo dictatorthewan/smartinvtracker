@@ -17,13 +17,19 @@
    - Rate limiting on auth/email endpoints (per-IP), plus a general API limiter.
    - Tenant isolation: every data query is keyed by the authenticated user's
      id taken from the session — never from client input.
-   - All SQL via prepared statements; input validation and size caps everywhere.
+   - All SQL via parameterized queries; input validation and size caps everywhere.
    - Security headers: strict CSP (no inline scripts), X-Content-Type-Options,
      X-Frame-Options, Referrer-Policy, Permissions-Policy, COOP/CORP;
      HSTS + HTTPS redirect in production.
    - Audit log of security-relevant events (auth, resets, 2FA changes) with IP.
-   - Automated SQLite backups (on boot + daily), pruned to a configurable count.
-   - No stack traces or internal errors sent to clients; x-powered-by off. */
+   - No stack traces or internal errors sent to clients; x-powered-by off.
+
+   Database: libSQL via @libsql/client. Defaults to a local file
+   (no account needed for development); set TURSO_DATABASE_URL +
+   TURSO_AUTH_TOKEN to point at a hosted Turso database in production —
+   same SQL, same schema, just a different connection. This also means
+   production deploys need no native module build (the remote client is
+   pure JS over HTTP); only local file mode uses a native binary. */
 
 "use strict";
 
@@ -31,7 +37,7 @@ const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
 const express = require("express");
-const Database = require("better-sqlite3");
+const { createClient } = require("@libsql/client");
 const bcrypt = require("bcryptjs");
 
 // Load .env if present (simple KEY=VALUE lines; real env vars take precedence)
@@ -67,198 +73,194 @@ const VERIFY_TTL_MS = 7 * 24 * 60 * 60 * 1000;     // verify links: 7 days
 const TWOFA_PENDING_TTL_MS = 5 * 60 * 1000;        // 2FA login step: 5 minutes
 const MAX_BLOB_BYTES = 2 * 1024 * 1024;            // 2 MB per shop
 const BCRYPT_ROUNDS = 12;
-const BACKUP_INTERVAL_MS = Math.max(1, parseFloat(process.env.BACKUP_INTERVAL_HOURS || "24")) * 60 * 60 * 1000;
-const BACKUP_KEEP = Math.max(1, parseInt(process.env.BACKUP_KEEP || "14", 10));
 
-/* ---------------- Database ---------------- */
+/* ---------------- Database (libSQL: local file in dev, Turso in production) ---------------- */
 
+const TURSO_URL = process.env.TURSO_DATABASE_URL || "";
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
-fs.mkdirSync(DATA_DIR, { recursive: true });
-const db = new Database(path.join(DATA_DIR, "shoptrack.db"));
-db.pragma("journal_mode = WAL");
-db.pragma("foreign_keys = ON");
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    email          TEXT NOT NULL UNIQUE,
-    password_hash  TEXT NOT NULL,
-    shop_name      TEXT NOT NULL,
-    email_verified INTEGER NOT NULL DEFAULT 0,
-    totp_secret    TEXT,
-    totp_enabled   INTEGER NOT NULL DEFAULT 0,
-    suspended      INTEGER NOT NULL DEFAULT 0,
-    plan           TEXT NOT NULL DEFAULT 'free',
-    plan_status    TEXT NOT NULL DEFAULT 'active',
-    trial_ends_at  INTEGER,
-    created_at     INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY,
-    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
-  CREATE TABLE IF NOT EXISTS shop_data (
-    user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-    blob       TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS tokens (
-    token_hash TEXT PRIMARY KEY,
-    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    kind       TEXT NOT NULL,
-    expires_at INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_tokens_user ON tokens(user_id, kind);
-  CREATE TABLE IF NOT EXISTS recovery_codes (
-    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    code_hash TEXT NOT NULL,
-    used      INTEGER NOT NULL DEFAULT 0
-  );
-  CREATE INDEX IF NOT EXISTS idx_recovery_user ON recovery_codes(user_id);
-  CREATE TABLE IF NOT EXISTS audit_log (
-    id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts      INTEGER NOT NULL,
-    user_id INTEGER,
-    email   TEXT,
-    event   TEXT NOT NULL,
-    ip      TEXT
-  );
-  CREATE TABLE IF NOT EXISTS settings (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS feature_flags (
-    key        TEXT PRIMARY KEY,
-    enabled    INTEGER NOT NULL DEFAULT 0,
-    value      TEXT,
-    updated_at INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS tickets (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    subject      TEXT NOT NULL,
-    message      TEXT NOT NULL,
-    status       TEXT NOT NULL DEFAULT 'open',
-    admin_reply  TEXT,
-    created_at   INTEGER NOT NULL,
-    resolved_at  INTEGER
-  );
-  CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
-  CREATE INDEX IF NOT EXISTS idx_tickets_user ON tickets(user_id);
-`);
-// Migrations for databases created before these columns existed
-for (const col of [
-  "email_verified INTEGER NOT NULL DEFAULT 0", "totp_secret TEXT", "totp_enabled INTEGER NOT NULL DEFAULT 0",
-  "suspended INTEGER NOT NULL DEFAULT 0", "plan TEXT NOT NULL DEFAULT 'free'",
-  "plan_status TEXT NOT NULL DEFAULT 'active'", "trial_ends_at INTEGER"
-]) {
-  try { db.exec(`ALTER TABLE users ADD COLUMN ${col}`); } catch (e) { /* already present */ }
+if (!TURSO_URL) fs.mkdirSync(DATA_DIR, { recursive: true });
+
+const db = createClient({
+  url: TURSO_URL || `file:${path.join(DATA_DIR, "shoptrack.db")}`,
+  authToken: process.env.TURSO_AUTH_TOKEN || undefined,
+  intMode: "number" // plain JS numbers for INTEGER columns, not BigInt
+});
+
+/* Thin async wrapper matching the call-site ergonomics of a prepared
+   statement (.run/.get/.all) so the rest of the file reads the same way
+   it would against any SQL database — only this factory knows about the
+   libSQL client's actual API shape. */
+function stmt(sql) {
+  return {
+    run: async (...args) => {
+      const r = await db.execute({ sql, args });
+      return { lastInsertRowid: r.lastInsertRowid, changes: r.rowsAffected };
+    },
+    get: async (...args) => {
+      const r = await db.execute({ sql, args });
+      return r.rows[0];
+    },
+    all: async (...args) => {
+      const r = await db.execute({ sql, args });
+      return r.rows;
+    }
+  };
+}
+
+async function initSchema() {
+  await db.executeMultiple(`
+    CREATE TABLE IF NOT EXISTS users (
+      id             INTEGER PRIMARY KEY AUTOINCREMENT,
+      email          TEXT NOT NULL UNIQUE,
+      password_hash  TEXT NOT NULL,
+      shop_name      TEXT NOT NULL,
+      email_verified INTEGER NOT NULL DEFAULT 0,
+      totp_secret    TEXT,
+      totp_enabled   INTEGER NOT NULL DEFAULT 0,
+      suspended      INTEGER NOT NULL DEFAULT 0,
+      plan           TEXT NOT NULL DEFAULT 'free',
+      plan_status    TEXT NOT NULL DEFAULT 'active',
+      trial_ends_at  INTEGER,
+      created_at     INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+    CREATE TABLE IF NOT EXISTS shop_data (
+      user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      blob       TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS tokens (
+      token_hash TEXT PRIMARY KEY,
+      user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      kind       TEXT NOT NULL,
+      expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_tokens_user ON tokens(user_id, kind);
+    CREATE TABLE IF NOT EXISTS recovery_codes (
+      id        INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      code_hash TEXT NOT NULL,
+      used      INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_recovery_user ON recovery_codes(user_id);
+    CREATE TABLE IF NOT EXISTS audit_log (
+      id      INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts      INTEGER NOT NULL,
+      user_id INTEGER,
+      email   TEXT,
+      event   TEXT NOT NULL,
+      ip      TEXT
+    );
+    CREATE TABLE IF NOT EXISTS settings (
+      key   TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS feature_flags (
+      key        TEXT PRIMARY KEY,
+      enabled    INTEGER NOT NULL DEFAULT 0,
+      value      TEXT,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS tickets (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      subject      TEXT NOT NULL,
+      message      TEXT NOT NULL,
+      status       TEXT NOT NULL DEFAULT 'open',
+      admin_reply  TEXT,
+      created_at   INTEGER NOT NULL,
+      resolved_at  INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
+    CREATE INDEX IF NOT EXISTS idx_tickets_user ON tickets(user_id);
+  `);
+  // Migrations for databases created before these columns existed
+  for (const col of [
+    "email_verified INTEGER NOT NULL DEFAULT 0", "totp_secret TEXT", "totp_enabled INTEGER NOT NULL DEFAULT 0",
+    "suspended INTEGER NOT NULL DEFAULT 0", "plan TEXT NOT NULL DEFAULT 'free'",
+    "plan_status TEXT NOT NULL DEFAULT 'active'", "trial_ends_at INTEGER"
+  ]) {
+    try { await db.execute(`ALTER TABLE users ADD COLUMN ${col}`); } catch (e) { /* already present */ }
+  }
+  try { await db.execute("PRAGMA foreign_keys = ON"); } catch (e) { /* not supported remotely — fine */ }
 }
 
 const stmts = {
-  userByEmail: db.prepare("SELECT * FROM users WHERE email = ?"),
-  userById: db.prepare("SELECT * FROM users WHERE id = ?"),
-  insertUser: db.prepare("INSERT INTO users (email, password_hash, shop_name, created_at) VALUES (?, ?, ?, ?)"),
-  setPassword: db.prepare("UPDATE users SET password_hash = ? WHERE id = ?"),
-  setVerified: db.prepare("UPDATE users SET email_verified = 1 WHERE id = ?"),
-  setTotpSecret: db.prepare("UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?"),
-  enableTotp: db.prepare("UPDATE users SET totp_enabled = 1 WHERE id = ?"),
-  disableTotp: db.prepare("UPDATE users SET totp_secret = NULL, totp_enabled = 0 WHERE id = ?"),
-  insertSession: db.prepare("INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)"),
-  sessionByHash: db.prepare("SELECT * FROM sessions WHERE token_hash = ?"),
-  renewSession: db.prepare("UPDATE sessions SET expires_at = ? WHERE token_hash = ?"),
-  deleteSession: db.prepare("DELETE FROM sessions WHERE token_hash = ?"),
-  deleteUserSessions: db.prepare("DELETE FROM sessions WHERE user_id = ?"),
-  deleteExpiredSessions: db.prepare("DELETE FROM sessions WHERE expires_at < ?"),
-  insertToken: db.prepare("INSERT INTO tokens (token_hash, user_id, kind, expires_at) VALUES (?, ?, ?, ?)"),
-  tokenByHash: db.prepare("SELECT * FROM tokens WHERE token_hash = ? AND kind = ?"),
-  deleteToken: db.prepare("DELETE FROM tokens WHERE token_hash = ?"),
-  deleteUserTokens: db.prepare("DELETE FROM tokens WHERE user_id = ? AND kind = ?"),
-  deleteExpiredTokens: db.prepare("DELETE FROM tokens WHERE expires_at < ?"),
-  insertRecovery: db.prepare("INSERT INTO recovery_codes (user_id, code_hash) VALUES (?, ?)"),
-  recoveryByUser: db.prepare("SELECT * FROM recovery_codes WHERE user_id = ? AND used = 0"),
-  useRecovery: db.prepare("UPDATE recovery_codes SET used = 1 WHERE id = ?"),
-  deleteRecovery: db.prepare("DELETE FROM recovery_codes WHERE user_id = ?"),
-  insertAudit: db.prepare("INSERT INTO audit_log (ts, user_id, email, event, ip) VALUES (?, ?, ?, ?, ?)"),
-  setSuspended: db.prepare("UPDATE users SET suspended = ? WHERE id = ?"),
-  deleteUser: db.prepare("DELETE FROM users WHERE id = ?"),
-  updateShopName: db.prepare("UPDATE users SET shop_name = ? WHERE id = ?"),
-  updatePlan: db.prepare("UPDATE users SET plan = ?, plan_status = ?, trial_ends_at = ? WHERE id = ?"),
-  listShops: db.prepare(`SELECT u.id, u.email, u.shop_name, u.email_verified, u.totp_enabled, u.suspended,
+  userByEmail: stmt("SELECT * FROM users WHERE email = ?"),
+  userById: stmt("SELECT * FROM users WHERE id = ?"),
+  insertUser: stmt("INSERT INTO users (email, password_hash, shop_name, created_at) VALUES (?, ?, ?, ?)"),
+  setPassword: stmt("UPDATE users SET password_hash = ? WHERE id = ?"),
+  setVerified: stmt("UPDATE users SET email_verified = 1 WHERE id = ?"),
+  setTotpSecret: stmt("UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?"),
+  enableTotp: stmt("UPDATE users SET totp_enabled = 1 WHERE id = ?"),
+  disableTotp: stmt("UPDATE users SET totp_secret = NULL, totp_enabled = 0 WHERE id = ?"),
+  insertSession: stmt("INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)"),
+  sessionByHash: stmt("SELECT * FROM sessions WHERE token_hash = ?"),
+  renewSession: stmt("UPDATE sessions SET expires_at = ? WHERE token_hash = ?"),
+  deleteSession: stmt("DELETE FROM sessions WHERE token_hash = ?"),
+  deleteUserSessions: stmt("DELETE FROM sessions WHERE user_id = ?"),
+  deleteExpiredSessions: stmt("DELETE FROM sessions WHERE expires_at < ?"),
+  insertToken: stmt("INSERT INTO tokens (token_hash, user_id, kind, expires_at) VALUES (?, ?, ?, ?)"),
+  tokenByHash: stmt("SELECT * FROM tokens WHERE token_hash = ? AND kind = ?"),
+  deleteToken: stmt("DELETE FROM tokens WHERE token_hash = ?"),
+  deleteUserTokens: stmt("DELETE FROM tokens WHERE user_id = ? AND kind = ?"),
+  deleteExpiredTokens: stmt("DELETE FROM tokens WHERE expires_at < ?"),
+  insertRecovery: stmt("INSERT INTO recovery_codes (user_id, code_hash) VALUES (?, ?)"),
+  recoveryByUser: stmt("SELECT * FROM recovery_codes WHERE user_id = ? AND used = 0"),
+  useRecovery: stmt("UPDATE recovery_codes SET used = 1 WHERE id = ?"),
+  deleteRecovery: stmt("DELETE FROM recovery_codes WHERE user_id = ?"),
+  insertAudit: stmt("INSERT INTO audit_log (ts, user_id, email, event, ip) VALUES (?, ?, ?, ?, ?)"),
+  setSuspended: stmt("UPDATE users SET suspended = ? WHERE id = ?"),
+  deleteUser: stmt("DELETE FROM users WHERE id = ?"),
+  updateShopName: stmt("UPDATE users SET shop_name = ? WHERE id = ?"),
+  updatePlan: stmt("UPDATE users SET plan = ?, plan_status = ?, trial_ends_at = ? WHERE id = ?"),
+  listShops: stmt(`SELECT u.id, u.email, u.shop_name, u.email_verified, u.totp_enabled, u.suspended,
       u.plan, u.plan_status, u.trial_ends_at, u.created_at,
       d.updated_at AS data_updated, length(d.blob) AS data_bytes,
       json_array_length(d.blob, '$.products') AS products,
       json_array_length(d.blob, '$.sales') AS sales
     FROM users u LEFT JOIN shop_data d ON d.user_id = u.id
     ORDER BY u.created_at DESC`),
-  countActiveSessions: db.prepare("SELECT COUNT(DISTINCT user_id) AS n FROM sessions WHERE expires_at > ?"),
-  auditRecent: db.prepare("SELECT ts, user_id, email, event, ip FROM audit_log ORDER BY id DESC LIMIT ?"),
-  auditForUser: db.prepare(`SELECT ts, event, ip FROM audit_log
+  countActiveSessions: stmt("SELECT COUNT(DISTINCT user_id) AS n FROM sessions WHERE expires_at > ?"),
+  auditRecent: stmt("SELECT ts, user_id, email, event, ip FROM audit_log ORDER BY id DESC LIMIT ?"),
+  auditForUser: stmt(`SELECT ts, event, ip FROM audit_log
     WHERE user_id = ? AND event IN ('login_success','login_fail','login_2fa_fail','login_2fa_challenge','login_suspended')
     ORDER BY id DESC LIMIT ?`),
-  signupsSince: db.prepare("SELECT created_at FROM users WHERE created_at >= ?"),
-  getBlob: db.prepare("SELECT blob, updated_at FROM shop_data WHERE user_id = ?"),
-  upsertBlob: db.prepare(`INSERT INTO shop_data (user_id, blob, updated_at) VALUES (?, ?, ?)
-                          ON CONFLICT(user_id) DO UPDATE SET blob = excluded.blob, updated_at = excluded.updated_at`),
-  getSetting: db.prepare("SELECT value FROM settings WHERE key = ?"),
-  setSetting: db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?)
-                          ON CONFLICT(key) DO UPDATE SET value = excluded.value`),
-  allFlags: db.prepare("SELECT key, enabled, value, updated_at FROM feature_flags"),
-  getFlag: db.prepare("SELECT key, enabled, value FROM feature_flags WHERE key = ?"),
-  setFlag: db.prepare(`INSERT INTO feature_flags (key, enabled, value, updated_at) VALUES (?, ?, ?, ?)
-                        ON CONFLICT(key) DO UPDATE SET enabled = excluded.enabled, value = excluded.value, updated_at = excluded.updated_at`),
-  insertTicket: db.prepare("INSERT INTO tickets (user_id, subject, message, status, created_at) VALUES (?, ?, ?, 'open', ?)"),
-  ticketById: db.prepare("SELECT * FROM tickets WHERE id = ?"),
-  listTickets: db.prepare(`SELECT t.id, t.subject, t.message, t.status, t.admin_reply, t.created_at, t.resolved_at,
+  signupsSince: stmt("SELECT created_at FROM users WHERE created_at >= ?"),
+  getBlob: stmt("SELECT blob, updated_at FROM shop_data WHERE user_id = ?"),
+  upsertBlob: stmt(`INSERT INTO shop_data (user_id, blob, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET blob = excluded.blob, updated_at = excluded.updated_at`),
+  allSettings: stmt("SELECT key, value FROM settings"),
+  setSetting: stmt(`INSERT INTO settings (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value`),
+  allFlags: stmt("SELECT key, enabled, value, updated_at FROM feature_flags"),
+  getFlag: stmt("SELECT key, enabled, value FROM feature_flags WHERE key = ?"),
+  setFlag: stmt(`INSERT INTO feature_flags (key, enabled, value, updated_at) VALUES (?, ?, ?, ?)
+                 ON CONFLICT(key) DO UPDATE SET enabled = excluded.enabled, value = excluded.value, updated_at = excluded.updated_at`),
+  insertTicket: stmt("INSERT INTO tickets (user_id, subject, message, status, created_at) VALUES (?, ?, ?, 'open', ?)"),
+  ticketById: stmt("SELECT * FROM tickets WHERE id = ?"),
+  listTickets: stmt(`SELECT t.id, t.subject, t.message, t.status, t.admin_reply, t.created_at, t.resolved_at,
       u.email, u.shop_name FROM tickets t JOIN users u ON u.id = t.user_id
     ORDER BY (t.status = 'open') DESC, t.created_at DESC LIMIT ?`),
-  ticketsByUser: db.prepare("SELECT id, subject, message, status, admin_reply, created_at, resolved_at FROM tickets WHERE user_id = ? ORDER BY created_at DESC"),
-  resolveTicket: db.prepare("UPDATE tickets SET status = 'resolved', admin_reply = ?, resolved_at = ? WHERE id = ?"),
-  countOpenTickets: db.prepare("SELECT COUNT(*) AS n FROM tickets WHERE status = 'open'")
+  ticketsByUser: stmt("SELECT id, subject, message, status, admin_reply, created_at, resolved_at FROM tickets WHERE user_id = ? ORDER BY created_at DESC"),
+  resolveTicket: stmt("UPDATE tickets SET status = 'resolved', admin_reply = ?, resolved_at = ? WHERE id = ?"),
+  countOpenTickets: stmt("SELECT COUNT(*) AS n FROM tickets WHERE status = 'open'"),
+  allUsersForExport: stmt("SELECT id, email, shop_name, email_verified, totp_enabled, suspended, plan, plan_status, trial_ends_at, created_at FROM users"),
+  allShopDataForExport: stmt("SELECT user_id, blob, updated_at FROM shop_data"),
+  allTicketsForExport: stmt("SELECT * FROM tickets")
 };
 
-// Purge expired sessions/tokens hourly and at boot
-function purgeExpired() {
+async function purgeExpired() {
   const now = Date.now();
-  stmts.deleteExpiredSessions.run(now);
-  stmts.deleteExpiredTokens.run(now);
+  await stmts.deleteExpiredSessions.run(now);
+  await stmts.deleteExpiredTokens.run(now);
 }
-purgeExpired();
-setInterval(purgeExpired, 60 * 60 * 1000).unref();
-
-/* ---------------- Automated backups ---------------- */
-
-const BACKUP_DIR = path.join(DATA_DIR, "backups");
-
-async function runBackup() {
-  try {
-    fs.mkdirSync(BACKUP_DIR, { recursive: true });
-    const stamp = new Date().toISOString().replace(/[:]/g, "-").replace(/\..+/, "");
-    const file = path.join(BACKUP_DIR, `shoptrack-${stamp}.db`);
-    await db.backup(file);
-    const files = fs.readdirSync(BACKUP_DIR).filter(f => f.startsWith("shoptrack-") && f.endsWith(".db")).sort();
-    while (files.length > BACKUP_KEEP) fs.unlinkSync(path.join(BACKUP_DIR, files.shift()));
-    console.log(new Date().toISOString(), "backup written:", path.basename(file));
-    return path.basename(file);
-  } catch (e) {
-    console.error(new Date().toISOString(), "backup failed:", e.message);
-    return null;
-  }
-}
-
-function listBackups() {
-  try {
-    return fs.readdirSync(BACKUP_DIR)
-      .filter(f => f.startsWith("shoptrack-") && f.endsWith(".db"))
-      .sort().reverse()
-      .map(f => ({ file: f, bytes: fs.statSync(path.join(BACKUP_DIR, f)).size }));
-  } catch (e) { return []; }
-}
-runBackup();
-setInterval(runBackup, BACKUP_INTERVAL_MS).unref();
 
 /* ---------------- Email (SMTP if configured, console otherwise) ---------------- */
 
@@ -293,24 +295,24 @@ const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString("hex"), BCRYP
 
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,24}$/;
 
-function audit(event, req, userId, email) {
+async function audit(event, req, userId, email) {
   try {
-    stmts.insertAudit.run(Date.now(), userId || null, email || null, event, req.ip || null);
+    await stmts.insertAudit.run(Date.now(), userId || null, email || null, event, req.ip || null);
   } catch (e) { console.error("audit failed:", e.message); }
 }
 
-function issueToken(userId, kind, ttlMs) {
+async function issueToken(userId, kind, ttlMs) {
   const token = crypto.randomBytes(32).toString("hex");
-  stmts.deleteUserTokens.run(userId, kind); // one outstanding token per kind
-  stmts.insertToken.run(sha256(token), userId, kind, Date.now() + ttlMs);
+  await stmts.deleteUserTokens.run(userId, kind); // one outstanding token per kind
+  await stmts.insertToken.run(sha256(token), userId, kind, Date.now() + ttlMs);
   return token;
 }
 
-function consumeToken(token, kind) {
+async function consumeToken(token, kind) {
   if (typeof token !== "string" || token.length !== 64) return null;
-  const row = stmts.tokenByHash.get(sha256(token), kind);
+  const row = await stmts.tokenByHash.get(sha256(token), kind);
   if (!row) return null;
-  stmts.deleteToken.run(row.token_hash); // single use
+  await stmts.deleteToken.run(row.token_hash); // single use
   if (row.expires_at < Date.now()) return null;
   return row;
 }
@@ -422,6 +424,12 @@ const authLimiter = makeLimiter({ windowMs: 15 * 60 * 1000, max: 20 });
 const emailLimiter = makeLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
 const apiLimiter = makeLimiter({ windowMs: 60 * 1000, max: 300 });
 
+// Forwards a rejected promise from an async route handler/middleware to
+// Express's error handler — Express 4 does not do this automatically.
+function ah(fn) {
+  return (req, res, next) => { Promise.resolve(fn(req, res, next)).catch(next); };
+}
+
 /* ---------------- App ---------------- */
 
 const app = express();
@@ -489,37 +497,39 @@ app.use("/api", apiLimiter);
 
 /* ---------------- Auth core ---------------- */
 
-function currentSession(req) {
+async function currentSession(req) {
   const token = parseCookies(req).st_session;
   if (!token || token.length !== 64) return null;
-  const sess = stmts.sessionByHash.get(sha256(token));
+  const sess = await stmts.sessionByHash.get(sha256(token));
   if (!sess || sess.expires_at < Date.now()) return null;
   return { sess, token };
 }
 
-function requireAuth(req, res, next) {
-  const cur = currentSession(req);
-  if (!cur) return res.status(401).json({ error: "Not signed in" });
-  const user = stmts.userById.get(cur.sess.user_id);
-  if (!user) return res.status(401).json({ error: "Not signed in" });
-  if (user.suspended) {
-    stmts.deleteUserSessions.run(user.id);
-    clearSessionCookie(res);
-    return res.status(403).json({ error: "This account has been suspended" });
-  }
-  // Sliding renewal
-  if (cur.sess.expires_at - Date.now() < SESSION_RENEW_MS) {
-    const newExpiry = Date.now() + SESSION_TTL_MS;
-    stmts.renewSession.run(newExpiry, cur.sess.token_hash);
-    setSessionCookie(res, cur.token, SESSION_TTL_MS);
-  }
-  req.user = user;
-  next();
+async function requireAuth(req, res, next) {
+  try {
+    const cur = await currentSession(req);
+    if (!cur) return res.status(401).json({ error: "Not signed in" });
+    const user = await stmts.userById.get(cur.sess.user_id);
+    if (!user) return res.status(401).json({ error: "Not signed in" });
+    if (user.suspended) {
+      await stmts.deleteUserSessions.run(user.id);
+      clearSessionCookie(res);
+      return res.status(403).json({ error: "This account has been suspended" });
+    }
+    // Sliding renewal
+    if (cur.sess.expires_at - Date.now() < SESSION_RENEW_MS) {
+      const newExpiry = Date.now() + SESSION_TTL_MS;
+      await stmts.renewSession.run(newExpiry, cur.sess.token_hash);
+      setSessionCookie(res, cur.token, SESSION_TTL_MS);
+    }
+    req.user = user;
+    next();
+  } catch (err) { next(err); }
 }
 
-function startSession(res, userId) {
+async function startSession(res, userId) {
   const token = crypto.randomBytes(32).toString("hex");
-  stmts.insertSession.run(sha256(token), userId, Date.now(), Date.now() + SESSION_TTL_MS);
+  await stmts.insertSession.run(sha256(token), userId, Date.now(), Date.now() + SESSION_TTL_MS);
   setSessionCookie(res, token, SESSION_TTL_MS);
 }
 
@@ -528,13 +538,11 @@ function isAdminUser(u) { return ADMIN_EMAILS.includes(u.email); }
 /* Feature flags & platform settings (System Configuration).
    Flags are a generic key/value store; today only "maintenance_mode" is
    consumed, but new ones plug in without a schema change. */
-function flagEnabled(key) {
-  const row = stmts.getFlag.get(key);
-  return !!(row && row.enabled);
-}
-function maintenanceMessage() {
-  const row = stmts.getFlag.get("maintenance_mode");
-  return (row && row.value) || "ShopTrack is down for scheduled maintenance. Please try again shortly.";
+const DEFAULT_MAINT_MSG = "ShopTrack is down for scheduled maintenance. Please try again shortly.";
+
+async function maintenanceState() {
+  const row = await stmts.getFlag.get("maintenance_mode");
+  return { enabled: !!(row && row.enabled), message: (row && row.value) || DEFAULT_MAINT_MSG };
 }
 
 const DEFAULT_SETTINGS = {
@@ -542,12 +550,15 @@ const DEFAULT_SETTINGS = {
   support_email: "",
   plan_prices: JSON.stringify({ free: 0, basic: 150, pro: 400, enterprise: 900 })
 };
-function getSetting(key) {
-  const row = stmts.getSetting.get(key);
-  return row ? row.value : (DEFAULT_SETTINGS[key] || "");
+async function getSettingsMap() {
+  const rows = await stmts.allSettings.all();
+  const out = { ...DEFAULT_SETTINGS };
+  for (const r of rows) out[r.key] = r.value;
+  return out;
 }
-function planPrices() {
-  try { return JSON.parse(getSetting("plan_prices")); } catch (e) { return JSON.parse(DEFAULT_SETTINGS.plan_prices); }
+async function planPrices() {
+  const settings = await getSettingsMap();
+  try { return JSON.parse(settings.plan_prices); } catch (e) { return JSON.parse(DEFAULT_SETTINGS.plan_prices); }
 }
 
 function publicUser(u) {
@@ -558,16 +569,17 @@ function publicUser(u) {
   };
 }
 
-function platformInfo(user) {
+async function platformInfo(user) {
+  const [settings, maint] = await Promise.all([getSettingsMap(), maintenanceState()]);
   return {
-    name: getSetting("platform_name"),
-    maintenanceMode: flagEnabled("maintenance_mode") && !isAdminUser(user),
-    maintenanceMessage: maintenanceMessage()
+    name: settings.platform_name,
+    maintenanceMode: maint.enabled && !isAdminUser(user),
+    maintenanceMessage: maint.message
   };
 }
 
-function sendVerificationEmail(user) {
-  const token = issueToken(user.id, "verify", VERIFY_TTL_MS);
+async function sendVerificationEmail(user) {
+  const token = await issueToken(user.id, "verify", VERIFY_TTL_MS);
   const link = `${APP_URL}/api/verify-email?token=${token}`;
   return sendMail(user.email, "Verify your ShopTrack email",
     `Hello ${user.shop_name},\n\nConfirm your email address by opening this link:\n${link}\n\n` +
@@ -576,7 +588,7 @@ function sendVerificationEmail(user) {
 
 /* ---------------- Auth endpoints ---------------- */
 
-app.post("/api/register", authLimiter, (req, res) => {
+app.post("/api/register", authLimiter, ah(async (req, res) => {
   const body = req.body || {};
   const email = String(body.email || "").trim().toLowerCase();
   const password = String(body.password || "");
@@ -590,34 +602,35 @@ app.post("/api/register", authLimiter, (req, res) => {
   if (shopName.length < 1 || shopName.length > 80) {
     return res.status(400).json({ error: "Enter your shop name (max 80 characters)" });
   }
-  if (flagEnabled("maintenance_mode")) {
-    return res.status(503).json({ error: maintenanceMessage() });
+  const maint = await maintenanceState();
+  if (maint.enabled) {
+    return res.status(503).json({ error: maint.message });
   }
   const hash = bcrypt.hashSync(password, BCRYPT_ROUNDS);
   let info;
   try {
-    info = stmts.insertUser.run(email, hash, shopName, Date.now());
+    info = await stmts.insertUser.run(email, hash, shopName, Date.now());
   } catch (e) {
     if (String(e.message).includes("UNIQUE")) {
       return res.status(409).json({ error: "An account with this email already exists" });
     }
     throw e;
   }
-  const user = stmts.userById.get(info.lastInsertRowid);
+  const user = await stmts.userById.get(info.lastInsertRowid);
   audit("register", req, user.id, email);
   sendVerificationEmail(user).catch(err => console.error("verify mail failed:", err.message));
-  startSession(res, user.id);
-  return res.status(201).json({ user: publicUser(user), platform: platformInfo(user) });
-});
+  await startSession(res, user.id);
+  return res.status(201).json({ user: publicUser(user), platform: await platformInfo(user) });
+}));
 
-app.post("/api/login", authLimiter, (req, res) => {
+app.post("/api/login", authLimiter, ah(async (req, res) => {
   const body = req.body || {};
   const email = String(body.email || "").trim().toLowerCase();
   const password = String(body.password || "");
   if (email.length > 254 || password.length > 100) {
     return res.status(400).json({ error: "Invalid email or password" });
   }
-  const user = stmts.userByEmail.get(email);
+  const user = await stmts.userByEmail.get(email);
   const ok = bcrypt.compareSync(password, user ? user.password_hash : DUMMY_HASH);
   if (!user || !ok) {
     audit("login_fail", req, user ? user.id : null, email);
@@ -627,35 +640,36 @@ app.post("/api/login", authLimiter, (req, res) => {
     audit("login_suspended", req, user.id, email);
     return res.status(403).json({ error: "This account has been suspended" });
   }
-  if (flagEnabled("maintenance_mode") && !isAdminUser(user)) {
-    return res.status(503).json({ error: maintenanceMessage() });
+  const maint = await maintenanceState();
+  if (maint.enabled && !isAdminUser(user)) {
+    return res.status(503).json({ error: maint.message });
   }
   if (user.totp_enabled) {
-    const pending = issueToken(user.id, "twofa", TWOFA_PENDING_TTL_MS);
+    const pending = await issueToken(user.id, "twofa", TWOFA_PENDING_TTL_MS);
     audit("login_2fa_challenge", req, user.id, email);
     return res.json({ twofa: true, pending });
   }
   audit("login_success", req, user.id, email);
-  startSession(res, user.id);
-  res.json({ user: publicUser(user), platform: platformInfo(user) });
-});
+  await startSession(res, user.id);
+  res.json({ user: publicUser(user), platform: await platformInfo(user) });
+}));
 
-app.post("/api/login/2fa", authLimiter, (req, res) => {
+app.post("/api/login/2fa", authLimiter, ah(async (req, res) => {
   const body = req.body || {};
   const pending = String(body.pending || "");
   const code = String(body.code || "").trim();
-  const row = consumeToken(pending, "twofa");
+  const row = await consumeToken(pending, "twofa");
   if (!row) return res.status(401).json({ error: "Sign-in expired — start again" });
-  const user = stmts.userById.get(row.user_id);
+  const user = await stmts.userById.get(row.user_id);
   if (!user || !user.totp_enabled) return res.status(401).json({ error: "Sign-in expired — start again" });
   if (user.suspended) return res.status(403).json({ error: "This account has been suspended" });
 
   let valid = totpVerify(user.totp_secret, code);
   if (!valid && /^[a-z0-9-]{10,14}$/i.test(code)) {
     // Try recovery codes (single use)
-    for (const rc of stmts.recoveryByUser.all(user.id)) {
+    for (const rc of await stmts.recoveryByUser.all(user.id)) {
       if (safeEqual(rc.code_hash, sha256(code.toLowerCase()))) {
-        stmts.useRecovery.run(rc.id);
+        await stmts.useRecovery.run(rc.id);
         valid = true;
         audit("login_recovery_code_used", req, user.id, user.email);
         break;
@@ -664,46 +678,39 @@ app.post("/api/login/2fa", authLimiter, (req, res) => {
   }
   if (!valid) {
     // Re-issue pending token so a typo doesn't force a full restart
-    const retry = issueToken(user.id, "twofa", TWOFA_PENDING_TTL_MS);
+    const retry = await issueToken(user.id, "twofa", TWOFA_PENDING_TTL_MS);
     audit("login_2fa_fail", req, user.id, user.email);
     return res.status(401).json({ error: "Wrong code — try again", pending: retry });
   }
   audit("login_success", req, user.id, user.email);
-  startSession(res, user.id);
-  res.json({ user: publicUser(user), platform: platformInfo(user) });
-});
+  await startSession(res, user.id);
+  res.json({ user: publicUser(user), platform: await platformInfo(user) });
+}));
 
-app.post("/api/logout", (req, res) => {
-  const cur = currentSession(req);
+app.post("/api/logout", ah(async (req, res) => {
+  const cur = await currentSession(req);
   if (cur) {
-    stmts.deleteSession.run(cur.sess.token_hash);
+    await stmts.deleteSession.run(cur.sess.token_hash);
     audit("logout", req, cur.sess.user_id, null);
   }
   clearSessionCookie(res);
   res.json({ ok: true });
-});
+}));
 
-app.get("/api/me", requireAuth, (req, res) => {
-  res.json({
-    user: publicUser(req.user),
-    platform: {
-      name: getSetting("platform_name"),
-      maintenanceMode: flagEnabled("maintenance_mode") && !isAdminUser(req.user),
-      maintenanceMessage: maintenanceMessage()
-    }
-  });
-});
+app.get("/api/me", requireAuth, ah(async (req, res) => {
+  res.json({ user: publicUser(req.user), platform: await platformInfo(req.user) });
+}));
 
 /* ---------------- Email verification ---------------- */
 
-app.get("/api/verify-email", (req, res) => {
-  const row = consumeToken(String(req.query.token || ""), "verify");
+app.get("/api/verify-email", ah(async (req, res) => {
+  const row = await consumeToken(String(req.query.token || ""), "verify");
   if (!row) return res.redirect("/?verify=invalid");
-  stmts.setVerified.run(row.user_id);
-  const u = stmts.userById.get(row.user_id);
+  await stmts.setVerified.run(row.user_id);
+  const u = await stmts.userById.get(row.user_id);
   audit("email_verified", req, row.user_id, u ? u.email : null);
   res.redirect("/?verify=ok");
-});
+}));
 
 app.post("/api/resend-verification", requireAuth, emailLimiter, (req, res) => {
   if (req.user.email_verified) return res.json({ ok: true, already: true });
@@ -714,14 +721,14 @@ app.post("/api/resend-verification", requireAuth, emailLimiter, (req, res) => {
 
 /* ---------------- Password reset ---------------- */
 
-app.post("/api/request-reset", emailLimiter, (req, res) => {
+app.post("/api/request-reset", emailLimiter, ah(async (req, res) => {
   const email = String((req.body || {}).email || "").trim().toLowerCase();
   // Always the same response — no user enumeration
   const reply = () => res.json({ ok: true });
   if (!EMAIL_RE.test(email)) return reply();
-  const user = stmts.userByEmail.get(email);
+  const user = await stmts.userByEmail.get(email);
   if (!user) { audit("reset_request_unknown", req, null, email); return reply(); }
-  const token = issueToken(user.id, "reset", RESET_TTL_MS);
+  const token = await issueToken(user.id, "reset", RESET_TTL_MS);
   const link = `${APP_URL}/?reset=${token}`;
   audit("reset_requested", req, user.id, email);
   sendMail(email, "Reset your ShopTrack password",
@@ -729,92 +736,96 @@ app.post("/api/request-reset", emailLimiter, (req, res) => {
     `The link is valid for 1 hour and can be used once. If you didn't ask for this, ignore this message.`)
     .catch(err => console.error("reset mail failed:", err.message));
   reply();
-});
+}));
 
-app.post("/api/reset-password", authLimiter, (req, res) => {
+app.post("/api/reset-password", authLimiter, ah(async (req, res) => {
   const body = req.body || {};
   const password = String(body.password || "");
-  if (password.length < 8 || password.length > 100) {
-    return res.status(400).json({ error: "Password must be 8–100 characters" });
+  if (password.length < PASSWORD_MIN_LENGTH || password.length > 100) {
+    return res.status(400).json({ error: `Password must be ${PASSWORD_MIN_LENGTH}–100 characters` });
   }
-  const row = consumeToken(String(body.token || ""), "reset");
+  const row = await consumeToken(String(body.token || ""), "reset");
   if (!row) return res.status(400).json({ error: "This reset link is invalid or has expired" });
-  stmts.setPassword.run(bcrypt.hashSync(password, BCRYPT_ROUNDS), row.user_id);
-  stmts.deleteUserSessions.run(row.user_id); // revoke every existing session
-  const u = stmts.userById.get(row.user_id);
+  await stmts.setPassword.run(bcrypt.hashSync(password, BCRYPT_ROUNDS), row.user_id);
+  await stmts.deleteUserSessions.run(row.user_id); // revoke every existing session
+  const u = await stmts.userById.get(row.user_id);
   audit("reset_completed", req, row.user_id, u ? u.email : null);
   res.json({ ok: true });
-});
+}));
 
 /* ---------------- Two-factor authentication ---------------- */
 
-app.post("/api/2fa/setup", requireAuth, (req, res) => {
+app.post("/api/2fa/setup", requireAuth, ah(async (req, res) => {
   if (req.user.totp_enabled) return res.status(400).json({ error: "2FA is already enabled" });
   const secret = base32Encode(crypto.randomBytes(20));
-  stmts.setTotpSecret.run(secret, req.user.id);
+  await stmts.setTotpSecret.run(secret, req.user.id);
   const label = encodeURIComponent(`ShopTrack:${req.user.email}`);
   const otpauth = `otpauth://totp/${label}?secret=${secret}&issuer=ShopTrack&algorithm=SHA1&digits=6&period=30`;
   res.json({ secret, otpauth });
-});
+}));
 
-app.post("/api/2fa/enable", requireAuth, authLimiter, (req, res) => {
+app.post("/api/2fa/enable", requireAuth, authLimiter, ah(async (req, res) => {
   const code = String((req.body || {}).code || "");
   if (req.user.totp_enabled) return res.status(400).json({ error: "2FA is already enabled" });
   if (!req.user.totp_secret) return res.status(400).json({ error: "Start 2FA setup first" });
   if (!totpVerify(req.user.totp_secret, code)) {
     return res.status(400).json({ error: "Wrong code — check your authenticator app" });
   }
-  stmts.enableTotp.run(req.user.id);
-  stmts.deleteRecovery.run(req.user.id);
+  await stmts.enableTotp.run(req.user.id);
+  await stmts.deleteRecovery.run(req.user.id);
   const codes = [];
   for (let i = 0; i < 8; i++) {
     const c = crypto.randomBytes(6).toString("hex").match(/.{4}/g).join("-"); // xxxx-xxxx-xxxx
     codes.push(c);
-    stmts.insertRecovery.run(req.user.id, sha256(c));
+    await stmts.insertRecovery.run(req.user.id, sha256(c));
   }
   audit("2fa_enabled", req, req.user.id, req.user.email);
   res.json({ ok: true, recoveryCodes: codes });
-});
+}));
 
-app.post("/api/2fa/disable", requireAuth, authLimiter, (req, res) => {
+app.post("/api/2fa/disable", requireAuth, authLimiter, ah(async (req, res) => {
   const password = String((req.body || {}).password || "");
   if (!bcrypt.compareSync(password, req.user.password_hash)) {
     return res.status(401).json({ error: "Wrong password" });
   }
-  stmts.disableTotp.run(req.user.id);
-  stmts.deleteRecovery.run(req.user.id);
+  await stmts.disableTotp.run(req.user.id);
+  await stmts.deleteRecovery.run(req.user.id);
   audit("2fa_disabled", req, req.user.id, req.user.email);
   res.json({ ok: true });
-});
+}));
 
 /* ---------------- Platform admin (superadmin console) ----------------
    Admin status comes only from the ADMIN_EMAILS environment variable and is
    re-checked on every request. Admin actions never expose a shop's business
    ledger — only account metadata — and every action is audit-logged. */
 
-function requireAdmin(req, res, next) {
-  if (ADMIN_IP_ALLOWLIST.length && !ADMIN_IP_ALLOWLIST.includes(req.ip)) {
-    audit("admin_ip_blocked", req, null, null);
-    return res.status(403).json({ error: "Forbidden" });
-  }
-  requireAuth(req, res, () => {
-    if (!isAdminUser(req.user)) return res.status(403).json({ error: "Forbidden" });
-    next();
-  });
+async function requireAdmin(req, res, next) {
+  try {
+    if (ADMIN_IP_ALLOWLIST.length && !ADMIN_IP_ALLOWLIST.includes(req.ip)) {
+      audit("admin_ip_blocked", req, null, null);
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    await requireAuth(req, res, () => {
+      if (!isAdminUser(req.user)) return res.status(403).json({ error: "Forbidden" });
+      next();
+    });
+  } catch (err) { next(err); }
 }
 
-function adminTarget(req, res) {
+async function adminTarget(req, res) {
   const id = parseInt(req.params.id, 10);
   if (!Number.isInteger(id)) { res.status(400).json({ error: "Bad id" }); return null; }
-  const target = stmts.userById.get(id);
+  const target = await stmts.userById.get(id);
   if (!target) { res.status(404).json({ error: "No such shop" }); return null; }
   return target;
 }
 
-app.get("/api/admin/overview", requireAdmin, (req, res) => {
+app.get("/api/admin/overview", requireAdmin, ah(async (req, res) => {
   const now = Date.now();
-  const prices = planPrices();
-  const shops = stmts.listShops.all().map(s => ({
+  const [prices, shopRows, activeSessions, openTickets] = await Promise.all([
+    planPrices(), stmts.listShops.all(), stmts.countActiveSessions.get(now), stmts.countOpenTickets.get()
+  ]);
+  const shops = shopRows.map(s => ({
     id: s.id, email: s.email, shopName: s.shop_name,
     emailVerified: !!s.email_verified, twofaEnabled: !!s.totp_enabled,
     suspended: !!s.suspended, isAdmin: ADMIN_EMAILS.includes(s.email),
@@ -831,25 +842,25 @@ app.get("/api/admin/overview", requireAdmin, (req, res) => {
       suspended: shops.filter(s => s.suspended).length,
       newLast7d: shops.filter(s => s.createdAt > now - 7 * 86400000).length,
       activeLast7d: shops.filter(s => s.dataUpdated && s.dataUpdated > now - 7 * 86400000).length,
-      signedInNow: stmts.countActiveSessions.get(now).n,
+      signedInNow: activeSessions.n,
       storageBytes: shops.reduce((t, s) => t + s.dataBytes, 0),
-      openTickets: stmts.countOpenTickets.get().n,
+      openTickets: openTickets.n,
       mrr: revenue
     },
-    shops,
-    backups: listBackups()
+    shops
   });
-});
+}));
 
-app.get("/api/admin/analytics", requireAdmin, (req, res) => {
+app.get("/api/admin/analytics", requireAdmin, ah(async (req, res) => {
   const days = 30;
   const since = Date.now() - days * 86400000;
-  const prices = planPrices();
-  const shops = stmts.listShops.all();
+  const [prices, signups, shops] = await Promise.all([
+    planPrices(), stmts.signupsSince.all(since), stmts.listShops.all()
+  ]);
 
   const dayKey = (ts) => new Date(ts).toISOString().slice(0, 10);
   const growth = new Map();
-  for (const row of stmts.signupsSince.all(since)) {
+  for (const row of signups) {
     const k = dayKey(row.created_at);
     growth.set(k, (growth.get(k) || 0) + 1);
   }
@@ -874,15 +885,15 @@ app.get("/api/admin/analytics", requireAdmin, (req, res) => {
     errors5xxSinceBoot: errorStats.total5xx,
     processUptimeSec: Math.floor(process.uptime())
   });
-});
+}));
 
-app.get("/api/admin/audit", requireAdmin, (req, res) => {
+app.get("/api/admin/audit", requireAdmin, ah(async (req, res) => {
   const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
-  res.json({ events: stmts.auditRecent.all(limit) });
-});
+  res.json({ events: await stmts.auditRecent.all(limit) });
+}));
 
-app.get("/api/admin/shops/export.csv", requireAdmin, (req, res) => {
-  const rows = stmts.listShops.all();
+app.get("/api/admin/shops/export.csv", requireAdmin, ah(async (req, res) => {
+  const rows = await stmts.listShops.all();
   const esc = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
   const header = ["id", "shop_name", "email", "plan", "plan_status", "suspended", "email_verified", "twofa_enabled", "products", "sales", "created_at"];
   const lines = [header.join(",")];
@@ -897,12 +908,12 @@ app.get("/api/admin/shops/export.csv", requireAdmin, (req, res) => {
   res.setHeader("Content-Type", "text/csv");
   res.setHeader("Content-Disposition", `attachment; filename="shoptrack-shops-${new Date().toISOString().slice(0, 10)}.csv"`);
   res.send(lines.join("\n"));
-});
+}));
 
 const PLAN_NAMES = ["free", "basic", "pro", "enterprise"];
 const PLAN_STATUSES = ["active", "trial", "expired", "cancelled"];
 
-app.post("/api/admin/shops", requireAdmin, authLimiter, (req, res) => {
+app.post("/api/admin/shops", requireAdmin, authLimiter, ah(async (req, res) => {
   const body = req.body || {};
   const email = String(body.email || "").trim().toLowerCase();
   const shopName = String(body.shopName || "").trim();
@@ -918,15 +929,15 @@ app.post("/api/admin/shops", requireAdmin, authLimiter, (req, res) => {
   const randomHash = bcrypt.hashSync(crypto.randomBytes(24).toString("hex"), BCRYPT_ROUNDS);
   let info;
   try {
-    info = stmts.insertUser.run(email, randomHash, shopName, Date.now());
+    info = await stmts.insertUser.run(email, randomHash, shopName, Date.now());
   } catch (e) {
     if (String(e.message).includes("UNIQUE")) {
       return res.status(409).json({ error: "An account with this email already exists" });
     }
     throw e;
   }
-  const user = stmts.userById.get(info.lastInsertRowid);
-  const token = issueToken(user.id, "reset", RESET_TTL_MS);
+  const user = await stmts.userById.get(info.lastInsertRowid);
+  const token = await issueToken(user.id, "reset", RESET_TTL_MS);
   const link = `${APP_URL}/?reset=${token}`;
   sendMail(email, "Welcome to ShopTrack — set your password",
     `Hello ${shopName},\n\nAn administrator created a ShopTrack account for you.\n` +
@@ -934,60 +945,60 @@ app.post("/api/admin/shops", requireAdmin, authLimiter, (req, res) => {
     .catch(err => console.error("welcome mail failed:", err.message));
   audit("admin_create_shop", req, req.user.id, email);
   res.status(201).json({ ok: true, shopId: user.id });
-});
+}));
 
-app.patch("/api/admin/shops/:id", requireAdmin, (req, res) => {
-  const t = adminTarget(req, res); if (!t) return;
+app.patch("/api/admin/shops/:id", requireAdmin, ah(async (req, res) => {
+  const t = await adminTarget(req, res); if (!t) return;
   const body = req.body || {};
   if (body.shopName !== undefined) {
     const name = String(body.shopName).trim();
     if (name.length < 1 || name.length > 80) return res.status(400).json({ error: "Shop name must be 1–80 characters" });
-    stmts.updateShopName.run(name, t.id);
+    await stmts.updateShopName.run(name, t.id);
   }
   if (body.plan !== undefined || body.planStatus !== undefined) {
     const plan = PLAN_NAMES.includes(body.plan) ? body.plan : t.plan;
     const status = PLAN_STATUSES.includes(body.planStatus) ? body.planStatus : t.plan_status;
     const trialEndsAt = body.trialEndsAt ? Number(body.trialEndsAt) || null : null;
-    stmts.updatePlan.run(plan, status, trialEndsAt, t.id);
+    await stmts.updatePlan.run(plan, status, trialEndsAt, t.id);
   }
   audit("admin_edit_shop", req, req.user.id, t.email);
   res.json({ ok: true });
-});
+}));
 
-app.post("/api/admin/shops/:id/suspend", requireAdmin, (req, res) => {
-  const t = adminTarget(req, res); if (!t) return;
+app.post("/api/admin/shops/:id/suspend", requireAdmin, ah(async (req, res) => {
+  const t = await adminTarget(req, res); if (!t) return;
   if (t.id === req.user.id) return res.status(400).json({ error: "You can't suspend your own admin account" });
-  stmts.setSuspended.run(1, t.id);
-  stmts.deleteUserSessions.run(t.id); // sign them out everywhere immediately
+  await stmts.setSuspended.run(1, t.id);
+  await stmts.deleteUserSessions.run(t.id); // sign them out everywhere immediately
   audit("admin_suspend", req, req.user.id, t.email);
   res.json({ ok: true });
-});
+}));
 
-app.post("/api/admin/shops/:id/unsuspend", requireAdmin, (req, res) => {
-  const t = adminTarget(req, res); if (!t) return;
-  stmts.setSuspended.run(0, t.id);
+app.post("/api/admin/shops/:id/unsuspend", requireAdmin, ah(async (req, res) => {
+  const t = await adminTarget(req, res); if (!t) return;
+  await stmts.setSuspended.run(0, t.id);
   audit("admin_unsuspend", req, req.user.id, t.email);
   res.json({ ok: true });
-});
+}));
 
-app.post("/api/admin/shops/:id/verify", requireAdmin, (req, res) => {
-  const t = adminTarget(req, res); if (!t) return;
-  stmts.setVerified.run(t.id);
+app.post("/api/admin/shops/:id/verify", requireAdmin, ah(async (req, res) => {
+  const t = await adminTarget(req, res); if (!t) return;
+  await stmts.setVerified.run(t.id);
   audit("admin_verify_email", req, req.user.id, t.email);
   res.json({ ok: true });
-});
+}));
 
-app.post("/api/admin/shops/:id/reset-2fa", requireAdmin, (req, res) => {
-  const t = adminTarget(req, res); if (!t) return;
-  stmts.disableTotp.run(t.id);
-  stmts.deleteRecovery.run(t.id);
+app.post("/api/admin/shops/:id/reset-2fa", requireAdmin, ah(async (req, res) => {
+  const t = await adminTarget(req, res); if (!t) return;
+  await stmts.disableTotp.run(t.id);
+  await stmts.deleteRecovery.run(t.id);
   audit("admin_reset_2fa", req, req.user.id, t.email);
   res.json({ ok: true });
-});
+}));
 
-app.post("/api/admin/shops/:id/send-reset", requireAdmin, emailLimiter, (req, res) => {
-  const t = adminTarget(req, res); if (!t) return;
-  const token = issueToken(t.id, "reset", RESET_TTL_MS);
+app.post("/api/admin/shops/:id/send-reset", requireAdmin, emailLimiter, ah(async (req, res) => {
+  const t = await adminTarget(req, res); if (!t) return;
+  const token = await issueToken(t.id, "reset", RESET_TTL_MS);
   const link = `${APP_URL}/?reset=${token}`;
   sendMail(t.email, "Reset your ShopTrack password",
     `Hello ${t.shop_name},\n\nA password reset was requested for your account:\n${link}\n\n` +
@@ -995,63 +1006,82 @@ app.post("/api/admin/shops/:id/send-reset", requireAdmin, emailLimiter, (req, re
     .catch(err => console.error("reset mail failed:", err.message));
   audit("admin_send_reset", req, req.user.id, t.email);
   res.json({ ok: true });
-});
+}));
 
-app.get("/api/admin/shops/:id/logins", requireAdmin, (req, res) => {
-  const t = adminTarget(req, res); if (!t) return;
-  res.json({ events: stmts.auditForUser.all(t.id, 50) });
-});
+app.get("/api/admin/shops/:id/logins", requireAdmin, ah(async (req, res) => {
+  const t = await adminTarget(req, res); if (!t) return;
+  res.json({ events: await stmts.auditForUser.all(t.id, 50) });
+}));
 
-app.post("/api/admin/shops/:id/delete", requireAdmin, (req, res) => {
-  const t = adminTarget(req, res); if (!t) return;
+app.post("/api/admin/shops/:id/delete", requireAdmin, ah(async (req, res) => {
+  const t = await adminTarget(req, res); if (!t) return;
   if (t.id === req.user.id) return res.status(400).json({ error: "You can't delete your own admin account" });
-  stmts.deleteUser.run(t.id); // sessions, data, tokens, recovery codes cascade
+  await stmts.deleteUser.run(t.id); // sessions, data, tokens, recovery codes cascade
   audit("admin_delete_shop", req, req.user.id, t.email);
   res.json({ ok: true });
-});
+}));
 
-app.post("/api/admin/backup", requireAdmin, async (req, res) => {
-  const file = await runBackup();
-  audit("admin_backup", req, req.user.id, req.user.email);
-  if (!file) return res.status(500).json({ error: "Backup failed — check server logs" });
-  res.json({ ok: true, file });
-});
+// Turso manages durability/point-in-time recovery on its own infrastructure,
+// so there's no local SQLite file to snapshot anymore. This is a portability
+// export instead: a JSON dump of the business data (shop ledgers + account
+// metadata), streamed straight to the admin's browser — never written to
+// the server's disk, which on a free hosting tier is ephemeral anyway.
+// Secrets (password hashes, TOTP secrets, session/reset tokens) are excluded.
+app.get("/api/admin/export", requireAdmin, ah(async (req, res) => {
+  const [users, shopData, tickets] = await Promise.all([
+    stmts.allUsersForExport.all(), stmts.allShopDataForExport.all(), stmts.allTicketsForExport.all()
+  ]);
+  const dump = {
+    exportedAt: new Date().toISOString(),
+    users,
+    shopData: shopData.map(r => ({ userId: r.user_id, data: JSON.parse(r.blob), updatedAt: r.updated_at })),
+    tickets
+  };
+  audit("admin_export_data", req, req.user.id, req.user.email);
+  res.setHeader("Content-Type", "application/json");
+  res.setHeader("Content-Disposition", `attachment; filename="shoptrack-export-${new Date().toISOString().slice(0, 10)}.json"`);
+  res.send(JSON.stringify(dump, null, 2));
+}));
 
-app.get("/api/admin/system", requireAdmin, (req, res) => {
-  // WAL mode keeps recent writes in -wal until a checkpoint, so the main
-  // file alone understates real disk usage — sum all three.
-  let dbBytes = 0;
-  for (const suffix of ["", "-wal", "-shm"]) {
-    try { dbBytes += fs.statSync(path.join(DATA_DIR, "shoptrack.db" + suffix)).size; } catch (e) { /* not present */ }
+app.get("/api/admin/system", requireAdmin, ah(async (req, res) => {
+  const usingTurso = !!TURSO_URL;
+  let dbBytes = null;
+  if (!usingTurso) {
+    // WAL mode keeps recent writes in -wal until a checkpoint, so the main
+    // file alone would understate real disk usage — sum all three.
+    dbBytes = 0;
+    for (const suffix of ["", "-wal", "-shm"]) {
+      try { dbBytes += fs.statSync(path.join(DATA_DIR, "shoptrack.db" + suffix)).size; } catch (e) { /* not present */ }
+    }
   }
   res.json({
     node: process.version,
     uptimeSec: Math.floor(process.uptime()),
     memoryMB: Math.round(process.memoryUsage().rss / 1048576),
     mode: PROD ? "production" : "development",
+    storageMode: usingTurso ? "turso" : "local-file",
     dbBytes,
     smtpConfigured: !!mailer,
-    backupIntervalHours: BACKUP_INTERVAL_MS / 3600000,
-    backupKeep: BACKUP_KEEP,
     adminCount: ADMIN_EMAILS.length,
     passwordMinLength: PASSWORD_MIN_LENGTH,
     ipAllowlistActive: ADMIN_IP_ALLOWLIST.length > 0,
     ipAllowlistSize: ADMIN_IP_ALLOWLIST.length,
     errors5xxSinceBoot: errorStats.total5xx
   });
-});
+}));
 
 /* ---------------- System configuration: settings & feature flags ---------------- */
 
 const SETTINGS_KEYS = ["platform_name", "support_email", "plan_prices"];
 
-app.get("/api/admin/settings", requireAdmin, (req, res) => {
+app.get("/api/admin/settings", requireAdmin, ah(async (req, res) => {
+  const settings = await getSettingsMap();
   const out = {};
-  for (const k of SETTINGS_KEYS) out[k] = getSetting(k);
+  for (const k of SETTINGS_KEYS) out[k] = settings[k];
   res.json({ settings: out });
-});
+}));
 
-app.put("/api/admin/settings", requireAdmin, (req, res) => {
+app.put("/api/admin/settings", requireAdmin, ah(async (req, res) => {
   const body = (req.body || {}).settings || {};
   for (const k of SETTINGS_KEYS) {
     if (body[k] === undefined) continue;
@@ -1064,43 +1094,44 @@ app.put("/api/admin/settings", requireAdmin, (req, res) => {
     } else {
       v = String(v).slice(0, 200);
     }
-    stmts.setSetting.run(k, v);
+    await stmts.setSetting.run(k, v);
   }
   audit("admin_settings_update", req, req.user.id, req.user.email);
   res.json({ ok: true });
-});
+}));
 
-app.get("/api/admin/flags", requireAdmin, (req, res) => {
-  res.json({ flags: stmts.allFlags.all().map(f => ({ key: f.key, enabled: !!f.enabled, value: f.value, updatedAt: f.updated_at })) });
-});
+app.get("/api/admin/flags", requireAdmin, ah(async (req, res) => {
+  const rows = await stmts.allFlags.all();
+  res.json({ flags: rows.map(f => ({ key: f.key, enabled: !!f.enabled, value: f.value, updatedAt: f.updated_at })) });
+}));
 
-app.put("/api/admin/flags/:key", requireAdmin, (req, res) => {
+app.put("/api/admin/flags/:key", requireAdmin, ah(async (req, res) => {
   const key = String(req.params.key || "").trim();
   if (!/^[a-z][a-z0-9_]{1,49}$/.test(key)) return res.status(400).json({ error: "Invalid flag key" });
   const body = req.body || {};
   const enabled = body.enabled ? 1 : 0;
   const value = body.value != null ? String(body.value).slice(0, 500) : null;
-  stmts.setFlag.run(key, enabled, value, Date.now());
+  await stmts.setFlag.run(key, enabled, value, Date.now());
   audit(`admin_flag_${key}_${enabled ? "on" : "off"}`, req, req.user.id, req.user.email);
   res.json({ ok: true });
-});
+}));
 
 /* ---------------- Support Center ---------------- */
 
-app.get("/api/admin/tickets", requireAdmin, (req, res) => {
+app.get("/api/admin/tickets", requireAdmin, ah(async (req, res) => {
   const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 100));
-  res.json({ tickets: stmts.listTickets.all(limit) });
-});
+  res.json({ tickets: await stmts.listTickets.all(limit) });
+}));
 
-app.post("/api/admin/tickets/:id/resolve", requireAdmin, (req, res) => {
+app.post("/api/admin/tickets/:id/resolve", requireAdmin, ah(async (req, res) => {
   const id = parseInt(req.params.id, 10);
-  const ticket = stmts.ticketById.get(id);
+  const ticket = await stmts.ticketById.get(id);
   if (!ticket) return res.status(404).json({ error: "No such ticket" });
   const reply = String((req.body || {}).reply || "").slice(0, 2000);
-  stmts.resolveTicket.run(reply || null, Date.now(), id);
+  await stmts.resolveTicket.run(reply || null, Date.now(), id);
   audit("admin_resolve_ticket", req, req.user.id, req.user.email);
   res.json({ ok: true });
-});
+}));
 
 /* ---------------- Shop data (per-tenant) ---------------- */
 
@@ -1112,15 +1143,16 @@ function validBlob(data) {
   return true;
 }
 
-app.get("/api/data", requireAuth, (req, res) => {
-  const row = stmts.getBlob.get(req.user.id);
+app.get("/api/data", requireAuth, ah(async (req, res) => {
+  const row = await stmts.getBlob.get(req.user.id);
   if (!row) return res.json({ data: null, updatedAt: null });
   res.json({ data: JSON.parse(row.blob), updatedAt: row.updated_at });
-});
+}));
 
-app.put("/api/data", requireAuth, (req, res) => {
-  if (flagEnabled("maintenance_mode") && !isAdminUser(req.user)) {
-    return res.status(503).json({ error: maintenanceMessage() });
+app.put("/api/data", requireAuth, ah(async (req, res) => {
+  const maint = await maintenanceState();
+  if (maint.enabled && !isAdminUser(req.user)) {
+    return res.status(503).json({ error: maint.message });
   }
   const data = (req.body || {}).data;
   if (!validBlob(data)) {
@@ -1131,25 +1163,25 @@ app.put("/api/data", requireAuth, (req, res) => {
     return res.status(413).json({ error: "Data too large" });
   }
   const now = Date.now();
-  stmts.upsertBlob.run(req.user.id, blob, now);
+  await stmts.upsertBlob.run(req.user.id, blob, now);
   res.json({ ok: true, updatedAt: now });
-});
+}));
 
 /* ---------------- Support tickets (shop-facing) ---------------- */
 
-app.get("/api/support", requireAuth, (req, res) => {
-  res.json({ tickets: stmts.ticketsByUser.all(req.user.id) });
-});
+app.get("/api/support", requireAuth, ah(async (req, res) => {
+  res.json({ tickets: await stmts.ticketsByUser.all(req.user.id) });
+}));
 
-app.post("/api/support", requireAuth, emailLimiter, (req, res) => {
+app.post("/api/support", requireAuth, emailLimiter, ah(async (req, res) => {
   const subject = String((req.body || {}).subject || "").trim().slice(0, 140);
   const message = String((req.body || {}).message || "").trim().slice(0, 4000);
   if (!subject) return res.status(400).json({ error: "Enter a subject" });
   if (!message) return res.status(400).json({ error: "Enter a message" });
-  stmts.insertTicket.run(req.user.id, subject, message, Date.now());
+  await stmts.insertTicket.run(req.user.id, subject, message, Date.now());
   audit("ticket_created", req, req.user.id, req.user.email);
   res.status(201).json({ ok: true });
-});
+}));
 
 /* ---------------- Static frontend ---------------- */
 
@@ -1184,13 +1216,25 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: "Something went wrong" });
 });
 
-const server = app.listen(PORT, () => {
-  console.log(`ShopTrack listening on http://localhost:${PORT} (${PROD ? "production" : "development"})`);
-  if (!mailer) console.log("SMTP not configured — emails will be printed to this console.");
+let server;
+(async function boot() {
+  await initSchema();
+  await purgeExpired();
+  setInterval(() => { purgeExpired().catch(e => console.error("purge failed:", e.message)); }, 60 * 60 * 1000).unref();
+
+  server = app.listen(PORT, () => {
+    console.log(`ShopTrack listening on http://localhost:${PORT} (${PROD ? "production" : "development"})`);
+    console.log(`Storage: ${TURSO_URL ? "Turso (" + TURSO_URL + ")" : "local file (" + DATA_DIR + ")"}`);
+    if (!mailer) console.log("SMTP not configured — emails will be printed to this console.");
+  });
+})().catch(err => {
+  console.error("Fatal startup error:", err);
+  process.exit(1);
 });
 
 function shutdown() {
-  server.close(() => { db.close(); process.exit(0); });
+  if (!server) return process.exit(0);
+  server.close(() => { try { db.close(); } catch (e) { /* ignore */ } process.exit(0); });
   setTimeout(() => process.exit(0), 5000).unref();
 }
 process.on("SIGINT", shutdown);

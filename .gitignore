@@ -12,6 +12,9 @@ data/
 .env.*
 !.env.example
 
+# Local tooling config
+.claude/
+
 # OS / editor noise
 Thumbs.db
 .DS_Store

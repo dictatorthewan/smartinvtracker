@@ -29,8 +29,28 @@ pure CSS (`public/styles.css`, "Desktop layout" section).
 | Piece | Tech | Notes |
 |---|---|---|
 | Backend | Node.js + Express | `server.js` — auth, sessions, per-tenant data API |
-| Database | SQLite (better-sqlite3, WAL) | `data/shoptrack.db` — users, sessions, shop data |
+| Database | libSQL (`@libsql/client`) | Local file in dev, [Turso](https://turso.tech) in production — same schema either way |
 | Frontend | Vanilla HTML/CSS/JS PWA | `public/` — served statically by the same server |
+
+### Database: local file in dev, Turso in production
+
+No database server to install and no account needed for local development —
+`npm start` uses a local SQLite-compatible file at `data/shoptrack.db`
+automatically. For production, create a free database at
+[turso.tech](https://turso.tech) (persists indefinitely, no credit card,
+generous free tier) and set two environment variables:
+
+```
+TURSO_DATABASE_URL=libsql://your-db-name.turso.io
+TURSO_AUTH_TOKEN=your-turso-auth-token
+```
+
+Same code, same SQL, same schema — only the connection target changes. This
+is why the app can run on a **free** hosting tier with no persistent disk
+(e.g. Render's free web service): the database lives on Turso, not on the
+app server's ephemeral filesystem, and production needs no native module
+build at all (the remote client is pure JS over HTTP; only local-file mode
+uses a native binary, and that only matters for your own dev machine).
 
 Shop data is stored per account as a validated transaction log (products,
 retailers, suppliers, sales, stock movements, payments). All financial numbers
@@ -74,9 +94,12 @@ never entered directly.
 - **Audit log:** security-relevant events (register, login success/failure,
   2FA challenges and failures, recovery-code use, resets, verification,
   2FA on/off, logout) recorded in the `audit_log` table with timestamp and IP.
-- **Automated backups:** SQLite snapshots to `data/backups/` on boot and every
-  `BACKUP_INTERVAL_HOURS` (default 24 h), keeping the newest `BACKUP_KEEP`
-  (default 14).
+- **Database durability:** in production, Turso handles backups and
+  point-in-time recovery on its own infrastructure — nothing to schedule.
+  The admin console's Export tab additionally offers an on-demand JSON
+  portability snapshot (business data + account metadata only — no password
+  hashes, TOTP secrets, or tokens), streamed straight to the browser rather
+  than stored on the app server's disk.
 - **Hygiene:** no secrets in code (see `.env.example`); DB and env files
   gitignored; no stack traces or internals in client-facing errors;
   `x-powered-by` disabled; service worker never caches API responses.
@@ -108,7 +131,8 @@ Tabs:
   revenue estimate.
 - **Support** — a lightweight ticket log: shop owners submit a message from
   their app's Settings screen; admins reply and resolve here.
-- **Audit log**, **Backups**, **System** (server/runtime info).
+- **Audit log**, **Export** (JSON data portability snapshot), **System**
+  (server/runtime info, including whether storage is Turso or a local file).
 
 Design notes:
 - Admin status is derived from `ADMIN_EMAILS` on every request — there is no
@@ -135,18 +159,24 @@ Design notes:
 
 ## Deploying to production
 
-1. Set `NODE_ENV=production` (enables HTTPS redirect, HSTS, Secure cookies,
-   `trust proxy`). See `.env.example`.
-2. Run behind an HTTPS reverse proxy (Caddy/nginx) or a platform that
-   terminates TLS (Railway, Render, Fly.io, a VPS).
-3. Persist the `data/` directory (it holds the SQLite database) and back it up.
-4. `npm start`.
+1. Create a free database at [turso.tech](https://turso.tech) and note its
+   URL and auth token.
+2. Set `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `NODE_ENV=production`,
+   `APP_URL` (your real domain), and `ADMIN_EMAILS`. See `.env.example` for
+   the full list including optional SMTP settings.
+3. Deploy behind HTTPS — any platform that terminates TLS works (Render,
+   Railway, Fly.io, a VPS behind Caddy/nginx). Because storage is Turso, not
+   a local file, **no persistent disk is required** — a free-tier web
+   service is enough.
+4. `npm start` (or let the platform run it — `package.json`'s `start`
+   script is `node server.js`).
 
 ## Project layout
 
 ```
 server.js          backend: auth, sessions, security middleware, data API
 public/            frontend PWA (index.html, app.js, styles.css, sw.js, …)
-data/              SQLite database (created at runtime, gitignored)
+                    + standalone admin console (admin.html, admin.js, admin.css)
+data/              local-file database for development only (gitignored)
 .env.example       production configuration reference
 ```

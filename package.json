@@ -12,8 +12,8 @@
     "node": ">=18"
   },
   "dependencies": {
+    "@libsql/client": "^0.17.4",
     "bcryptjs": "^2.4.3",
-    "better-sqlite3": "^11.10.0",
     "express": "^4.21.2",
     "nodemailer": "^9.0.3"
   }
