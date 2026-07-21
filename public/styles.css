@@ -233,6 +233,16 @@ body.unauthed .maintenance-banner { display: none; }
 .list-item .li-sub { font-size: 0.8rem; color: var(--muted); }
 .list-item .li-right { text-align: right; white-space: nowrap; }
 .list-item .li-amount { font-weight: 700; }
+.del-btn {
+  border: none;
+  background: none;
+  font-size: 0.95rem;
+  cursor: pointer;
+  padding: 4px 6px;
+  opacity: 0.55;
+  border-radius: 8px;
+}
+.del-btn:hover { opacity: 1; background: var(--danger-light); }
 .list-item.clickable { cursor: pointer; }
 
 .badge {

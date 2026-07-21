@@ -87,6 +87,9 @@ function emptyData() {
 /* ================= Derived calculations ================= */
 
 function product(id)  { return db.products.find(p => p.id === id); }
+// Products hidden by "delete with history" stay in db.products (so past
+// sales and reports keep working) but are excluded from every active list.
+function activeProducts() { return db.products.filter(p => !p.archived); }
 function retailer(id) { return db.retailers.find(r => r.id === id); }
 function supplier(id) { return db.suppliers.find(s => s.id === id); }
 
@@ -143,7 +146,7 @@ function salesInRange(from, to) {
 }
 
 function lowStockList() {
-  return db.products
+  return activeProducts()
     .map(p => ({ p, qty: stockOf(p.id) }))
     .filter(x => x.qty <= x.p.lowStock)
     .sort((a, b) => a.qty - b.qty);
@@ -224,7 +227,7 @@ function renderDashboard() {
   const profit  = today.reduce((t, s) => t + saleProfit(s), 0);
 
   let stockUnits = 0, stockValue = 0;
-  for (const p of db.products) {
+  for (const p of activeProducts()) {
     const q = stockOf(p.id);
     stockUnits += q;
     stockValue += q * p.costPrice;
@@ -246,7 +249,7 @@ function renderDashboard() {
         </div>`).join("");
 
   // Brand-new shop: guide the first steps instead of showing empty stats
-  const bottomCard = db.products.length === 0
+  const bottomCard = activeProducts().length === 0
     ? `<div class="card">
         <h3>👋 Get started</h3>
         <p class="small">Welcome to ShopTrack! Set up your shop in three steps:</p>
@@ -340,7 +343,7 @@ function setSaleSearch(v) {
 
 function renderSalesProductList() {
   const q = saleSearch.trim().toLowerCase();
-  const items = db.products
+  const items = activeProducts()
     .filter(p => !q || p.name.toLowerCase().includes(q) || p.category.toLowerCase().includes(q))
     .map(p => {
       const avail = stockOf(p.id);
@@ -387,6 +390,7 @@ function renderSales() {
       <div class="li-right">
         <div class="li-amount">${ghs(saleTotal(s))}</div>
         <div class="li-sub pos">+${ghs(saleProfit(s))} profit</div>
+        <button class="del-btn" title="Delete this sale" data-action="delete-sale" data-arg="${s.id}">🗑️</button>
       </div>
     </div>`;
   }).join("");
@@ -446,7 +450,7 @@ function recordSale() {
 /* ================= Inventory ================= */
 
 function renderInventory() {
-  const rows = db.products.map(p => {
+  const rows = activeProducts().map(p => {
     const qty = stockOf(p.id);
     const lowBadge = qty <= p.lowStock ? `<span class="badge ${qty <= 0 ? "red" : "amber"}">LOW</span>` : "";
     return `<div class="list-item clickable" data-action="edit-product" data-arg="${p.id}">
@@ -472,7 +476,10 @@ function renderInventory() {
         <div class="li-title">${labels[m.type] || m.type} — ${esc(p ? p.name.split(" (")[0] : "?")}</div>
         <div class="li-sub">${fmtDateTime(m.ts)}${who}${m.onCredit ? " · on credit" : ""}</div>
       </div>
-      <div class="li-right"><span class="li-amount ${m.type === "received" ? "pos" : "neg"}">${m.type === "received" ? "+" : "−"}${m.qty}</span></div>
+      <div class="li-right">
+        <span class="li-amount ${m.type === "received" ? "pos" : "neg"}">${m.type === "received" ? "+" : "−"}${m.qty}</span>
+        ${m.saleId ? "" : `<button class="del-btn" title="Delete this entry" data-action="delete-movement" data-arg="${m.id}">🗑️</button>`}
+      </div>
     </div>`;
   }).join("");
 
@@ -494,7 +501,7 @@ function renderInventory() {
 }
 
 function productOptions(selectedId) {
-  return db.products.map(p =>
+  return activeProducts().map(p =>
     `<option value="${p.id}" ${selectedId === p.id ? "selected" : ""}>${esc(p.name)} (${stockOf(p.id)} in stock)</option>`).join("");
 }
 
@@ -516,7 +523,8 @@ function openProductForm(pid) {
     ${p ? "" : `<div class="field"><label>Opening stock (units, optional)</label>
       <input id="pf-open" type="number" inputmode="numeric" min="0" step="1" value="0">
       <div class="hint">Recorded as a stock receipt so totals stay accurate</div></div>`}
-    <button class="btn block" data-action="save-product" data-arg="${p ? p.id : ""}">${p ? "Save changes" : "Add product"}</button>`);
+    <button class="btn block" data-action="save-product" data-arg="${p ? p.id : ""}">${p ? "Save changes" : "Add product"}</button>
+    ${p ? `<button class="btn danger block" style="margin-top:8px" data-action="delete-product" data-arg="${p.id}">🗑️ Delete product</button>` : ""}`);
 }
 
 function saveProduct(pid) {
@@ -544,7 +552,7 @@ function saveProduct(pid) {
 }
 
 function openReceiveStock() {
-  if (db.products.length === 0) { toast("Add a product first"); return; }
+  if (activeProducts().length === 0) { toast("Add a product first"); return; }
   openModal("Receive Stock", `
     <div class="field"><label>Product</label>
       <select id="rs-product" data-change="prefill-cost">${productOptions()}</select></div>
@@ -590,7 +598,7 @@ function saveReceiveStock() {
 }
 
 function openDamagedStock() {
-  if (db.products.length === 0) { toast("Add a product first"); return; }
+  if (activeProducts().length === 0) { toast("Add a product first"); return; }
   openModal("Damaged / Lost Stock", `
     <div class="field"><label>Product</label>
       <select id="dm-product">${productOptions()}</select></div>
@@ -612,6 +620,63 @@ function saveDamagedStock() {
   db.movements.push({ id: uid("m"), ts: Date.now(), type: "damaged", productId: pid, qty, note });
   saveDB(); closeModal(); render();
   toast("Damage recorded — stock reduced by " + qty);
+}
+
+/* ---- Correcting mistakes: delete a wrongly entered movement or sale.
+   Safe because every number (stock, balances, profit, reports) is derived
+   from the transaction log — removing an entry recomputes everything. ---- */
+
+function deleteProduct(pid) {
+  const p = product(pid);
+  if (!p) return;
+  const usedInSales = db.sales.some(s => s.lines.some(l => l.productId === pid));
+  if (!usedInSales) {
+    if (!window.confirm(`Delete ${p.name}?\n\nIts stock records will also be removed. This cannot be undone.`)) return;
+    db.products = db.products.filter(x => x.id !== pid);
+    db.movements = db.movements.filter(m => m.productId !== pid);
+    toast("Product deleted");
+  } else {
+    if (!window.confirm(`${p.name} appears in past sales, so deleting it fully would break your sales history and reports.\n\nIt will be archived instead: hidden from all your product lists, while past sales and reports keep working.`)) return;
+    p.archived = true;
+    toast("Product archived — past records kept");
+  }
+  saveDB(); closeModal(); render();
+}
+
+function deleteMovement(mid) {
+  const m = db.movements.find(x => x.id === mid);
+  if (!m) return;
+  if (m.saleId) { toast("This entry belongs to a sale — delete the sale instead"); return; }
+  const p = product(m.productId);
+  const pname = p ? p.name.split(" (")[0] : "this product";
+  let msg;
+  if (m.type === "received") {
+    msg = `Delete this stock receipt? ${m.qty} units of ${pname} will be removed from stock records` +
+      (m.onCredit && m.supplierId ? `, and the balance owed to ${supplier(m.supplierId).name} will go down by ${ghs(m.qty * m.costPrice)}.` : ".");
+    const after = stockOf(m.productId) - m.qty;
+    if (after < 0) msg += `\n\nWarning: ${pname} stock would show ${after} (sales already used these units).`;
+  } else {
+    msg = `Delete this ${m.type} entry? ${m.qty} units of ${pname} will be added back to stock.`;
+  }
+  if (!window.confirm(msg)) return;
+  db.movements = db.movements.filter(x => x.id !== mid);
+  saveDB(); render();
+  toast("Entry deleted — totals updated");
+}
+
+function deleteSale(sid) {
+  const s = db.sales.find(x => x.id === sid);
+  if (!s) return;
+  let msg = `Delete this sale of ${ghs(saleTotal(s))}? The items will be returned to stock`;
+  if (s.method === "Credit" && s.retailerId) {
+    msg += `, and ${retailer(s.retailerId).name}'s balance will go down by ${ghs(saleTotal(s))}`;
+  }
+  msg += ".";
+  if (!window.confirm(msg)) return;
+  db.sales = db.sales.filter(x => x.id !== sid);
+  db.movements = db.movements.filter(x => x.saleId !== sid);
+  saveDB(); render();
+  toast("Sale deleted — stock and totals updated");
 }
 
 /* ================= Retailers ================= */
@@ -864,7 +929,7 @@ function renderReports() {
       perf.set(l.productId, e);
     }
   }
-  const ranked = db.products
+  const ranked = activeProducts()
     .map(p => ({ p, ...(perf.get(p.id) || { qty: 0, revenue: 0, profit: 0 }) }))
     .sort((a, b) => b.qty - a.qty);
   const best = ranked.filter(x => x.qty > 0).slice(0, 5);
@@ -1283,6 +1348,9 @@ const ACTIONS = {
   "save-product": el => saveProduct(el.dataset.arg || null),
   "save-receive": () => saveReceiveStock(),
   "save-damaged": () => saveDamagedStock(),
+  "delete-movement": el => deleteMovement(el.dataset.arg),
+  "delete-sale": el => deleteSale(el.dataset.arg),
+  "delete-product": el => deleteProduct(el.dataset.arg),
   "open-add-retailer": () => openAddRetailer(),
   "retailer-detail": el => openRetailerDetail(el.dataset.arg),
   "save-retailer": () => saveRetailer(),
