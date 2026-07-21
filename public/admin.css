@@ -1,0 +1,50 @@
+/* Platform-admin console — distinct dark-navy identity on top of styles.css */
+
+:root {
+  --admin: #1d3557;
+  --admin-dark: #14263f;
+  --admin-light: #e8eef7;
+}
+
+.admin-header { background: var(--admin); }
+.admin-auth { background: linear-gradient(160deg, var(--admin) 0%, var(--admin-dark) 100%); }
+.admin-btn { background: var(--admin); }
+.admin-btn:active { background: var(--admin-dark); }
+
+.admin-tabs { margin-bottom: 16px; }
+.admin-tabs button.active {
+  border-color: var(--admin);
+  background: var(--admin-light);
+  color: var(--admin);
+}
+
+#main { padding-bottom: 40px; }
+
+.admin-search { margin-bottom: 12px; }
+.admin-search input {
+  width: 100%;
+  padding: 12px;
+  border: 1.5px solid var(--border);
+  border-radius: 10px;
+  font-size: 1rem;
+}
+
+.kv-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.9rem;
+}
+.kv-row:last-child { border-bottom: none; }
+.kv-row .kv-key { color: var(--muted); }
+.kv-row .kv-val { font-weight: 600; text-align: right; }
+
+/* This page has no sidebar — undo the shop app's desktop offsets */
+@media (min-width: 1000px) {
+  #main { margin-left: 0; max-width: 1100px; margin-inline: auto; }
+  .toast { left: 50%; }
+  .admin-tabs button { flex: 0 0 auto; min-width: 130px; }
+  .stat-grid { grid-template-columns: repeat(5, 1fr); }
+}

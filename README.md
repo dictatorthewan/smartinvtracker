@@ -83,19 +83,54 @@ never entered directly.
 
 ## Superadmin console
 
-Accounts listed in the `ADMIN_EMAILS` environment variable (comma-separated)
-get an extra **Admin** tab: platform stats (shops, activity, storage), the
-full shop list with per-shop actions (suspend/unsuspend, mark email verified,
-reset a locked-out user's 2FA, send a password-reset link, delete a shop and
-all its data), manual backups, and the audit log.
+A **standalone** console at **`/admin`** — separate HTML/CSS/JS from the shop
+app, sharing only the design language and the auth/session system. Accounts
+listed in the `ADMIN_EMAILS` environment variable (comma-separated) sign in
+there directly; visiting `/` with an admin session redirects to `/admin`
+automatically. Admin accounts are **management-only** — they have no shop
+screens or business ledger of their own. To also run a shop, use a separate
+(non-admin) email.
 
-Admin design notes:
+Tabs:
+- **Overview** — platform stats (shop count, active-in-7-days, suspended,
+  verified, storage, open tickets, MRR) and the newest shops + latest activity.
+- **Shops** — create a shop (the owner sets their own password via an emailed
+  link — the admin never sees or chooses it), edit name/plan/status/trial
+  date, per-shop login history, suspend/unsuspend, mark verified, reset a
+  locked-out user's 2FA, send a password-reset link, delete a shop and all
+  its data, and a CSV export of every shop.
+- **Analytics** — signups by day (30-day chart), estimated MRR and revenue by
+  plan, and the in-memory server error count.
+- **Security** — 2FA adoption across shops, admin IP-allowlist status,
+  password policy, and current signed-in session count.
+- **Configuration** — maintenance mode (with a custom message shown to
+  users), platform name / support email, and plan prices used for the
+  revenue estimate.
+- **Support** — a lightweight ticket log: shop owners submit a message from
+  their app's Settings screen; admins reply and resolve here.
+- **Audit log**, **Backups**, **System** (server/runtime info).
+
+Design notes:
 - Admin status is derived from `ADMIN_EMAILS` on every request — there is no
   database flag and no endpoint that can grant it.
 - Admins see shop **metadata** only (counts, sizes, activity) — never a shop's
   business ledger.
 - Suspending signs the shop out everywhere immediately; deleting cascades all
   of the shop's data. Admins cannot suspend or delete their own account.
+- **Maintenance mode** blocks new registrations and logins for everyone except
+  admins; shop owners already signed in can still view their data but can't
+  save changes (`PUT /api/data` returns `503` with the configured message).
+- **Billing** is manual plan/status labels, not a real payment processor — no
+  processor is wired up, so "revenue" is an estimate from admin-assigned
+  plans, clearly labeled as such in the UI.
+- **Role tiers** (e.g. support-only admins) were intentionally deferred —
+  today `ADMIN_EMAILS` grants full power to every listed address. Revisit if
+  you hire staff who need restricted access.
+- **Device management** was intentionally left out — there's no native
+  device layer to track meaningfully in a web app; login history (per-shop,
+  from the audit log) is the closest useful equivalent.
+- Optional `ADMIN_IP_ALLOWLIST` (comma-separated IPs) restricts who can call
+  the admin API at all, even with valid admin credentials + 2FA.
 - Every admin action is written to the audit log with IP.
 
 ## Deploying to production

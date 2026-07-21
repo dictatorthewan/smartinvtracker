@@ -38,6 +38,7 @@ async function api(path, method = "GET", body) {
   if (!res.ok) {
     const err = new Error(j.error || "Something went wrong");
     err.payload = j;
+    err.status = res.status;
     throw err;
   }
   return j;
@@ -60,9 +61,12 @@ async function pushData() {
     if (pushFailed) { pushFailed = false; toast("Back online — changes saved"); }
   } catch (e) {
     if (e.message === "unauthed") return;
-    if (!pushFailed) { pushFailed = true; toast("⚠️ Could not reach server — retrying…"); }
+    if (!pushFailed) {
+      pushFailed = true;
+      toast(e.status === 503 ? "⚠️ " + e.message + " — will save once it's back" : "⚠️ Could not reach server — retrying…");
+    }
     clearTimeout(pushTimer);
-    pushTimer = setTimeout(pushData, 5000);
+    pushTimer = setTimeout(pushData, e.status === 503 ? 20000 : 5000);
   }
 }
 
@@ -206,8 +210,7 @@ function render() {
     inventory: renderInventory,
     retailers: renderRetailers,
     suppliers: renderSuppliers,
-    reports: renderReports,
-    admin: renderAdmin
+    reports: renderReports
   };
   renderers[currentView]();
 }
@@ -935,125 +938,6 @@ function renderReports() {
     </div>`;
 }
 
-/* ================= Platform admin console ================= */
-
-function fmtBytes(n) {
-  if (!n) return "0 KB";
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
-  return (n / (1024 * 1024)).toFixed(2) + " MB";
-}
-
-function renderAdmin() {
-  const el = document.getElementById("view-admin");
-  el.innerHTML = `<div class="view-title">🛡️ Admin</div><p class="empty-note">Loading…</p>`;
-  loadAdmin(el);
-}
-
-async function loadAdmin(el) {
-  let ov, auditLog;
-  try {
-    ov = await api("/admin/overview");
-    auditLog = await api("/admin/audit?limit=50");
-  } catch (e) {
-    el.innerHTML = `<div class="view-title">🛡️ Admin</div>
-      <p class="empty-note">${esc(e.message === "network" ? "Cannot reach the server" : e.message)}</p>`;
-    return;
-  }
-  const s = ov.stats;
-
-  const shopRows = ov.shops.map(u => {
-    const badges = [
-      u.isAdmin ? `<span class="badge">ADMIN</span>` : "",
-      u.suspended ? `<span class="badge red">SUSPENDED</span>` : "",
-      u.emailVerified ? "" : `<span class="badge amber">unverified</span>`,
-      u.twofaEnabled ? `<span class="badge gray">2FA</span>` : ""
-    ].join(" ");
-    const activity = u.dataUpdated
-      ? `last active ${fmtDate(u.dataUpdated)} · ${u.products} products · ${u.sales} sales · ${fmtBytes(u.dataBytes)}`
-      : "no data yet";
-    const act = (a, lbl, cls) =>
-      `<button class="btn small ${cls || "secondary"}" data-action="admin-act" data-arg="${u.id}" data-arg2="${a}">${lbl}</button>`;
-    const actions = u.isAdmin && u.id === currentUser.id ? `<span class="small muted">(you)</span>` : [
-      u.suspended ? act("unsuspend", "Unsuspend") : act("suspend", "Suspend"),
-      u.emailVerified ? "" : act("verify", "Mark verified"),
-      u.twofaEnabled ? act("reset-2fa", "Reset 2FA") : "",
-      act("send-reset", "Send reset link"),
-      act("delete", "Delete", "danger")
-    ].join(" ");
-    return `<div class="list-item">
-      <div class="li-main">
-        <div class="li-title">${esc(u.shopName)} ${badges}</div>
-        <div class="li-sub">${esc(u.email)} · joined ${fmtDate(u.createdAt)} · ${esc(activity)}</div>
-        <div class="btn-row" style="margin:8px 0 0">${actions}</div>
-      </div>
-    </div>`;
-  }).join("");
-
-  const auditRows = auditLog.events.map(ev =>
-    `<div class="list-item">
-      <div class="li-main">
-        <div class="li-title">${esc(ev.event)}</div>
-        <div class="li-sub">${fmtDateTime(ev.ts)} · ${esc(ev.email || "u" + (ev.user_id || "?"))} · ${esc(ev.ip || "")}</div>
-      </div>
-    </div>`).join("");
-
-  const backupRows = ov.backups.slice(0, 5).map(b =>
-    `<div class="list-item">
-      <div class="li-main"><div class="li-title">${esc(b.file)}</div></div>
-      <div class="li-right"><span class="li-sub">${fmtBytes(b.bytes)}</span></div>
-    </div>`).join("");
-
-  el.innerHTML = `
-    <div class="view-title">🛡️ Admin</div>
-    <div class="stat-grid">
-      <div class="stat"><div class="stat-label">Shops</div><div class="stat-value">${s.shops}</div>
-        <div class="stat-sub">${s.newLast7d} new this week</div></div>
-      <div class="stat good"><div class="stat-label">Active (7 days)</div><div class="stat-value">${s.activeLast7d}</div>
-        <div class="stat-sub">${s.signedInNow} signed in now</div></div>
-      <div class="stat ${s.suspended ? "bad" : ""}"><div class="stat-label">Suspended</div><div class="stat-value">${s.suspended}</div></div>
-      <div class="stat"><div class="stat-label">Verified</div><div class="stat-value">${s.verified}/${s.shops}</div></div>
-      <div class="stat"><div class="stat-label">Data stored</div><div class="stat-value">${fmtBytes(s.storageBytes)}</div></div>
-    </div>
-    <div class="card">
-      <h3>Shops</h3>
-      ${shopRows || `<p class="empty-note">No shops yet</p>`}
-    </div>
-    <div class="card">
-      <h3>Backups</h3>
-      <div class="btn-row"><button class="btn small" data-action="admin-backup">💾 Backup now</button></div>
-      ${backupRows || `<p class="empty-note">No backups yet</p>`}
-    </div>
-    <div class="card">
-      <h3>Audit log (latest 50)</h3>
-      ${auditRows || `<p class="empty-note">Nothing logged yet</p>`}
-    </div>`;
-}
-
-async function adminAction(id, act) {
-  const confirms = {
-    suspend: "Suspend this shop? They will be signed out everywhere and unable to sign in.",
-    delete: "Permanently DELETE this shop and ALL of its data? This cannot be undone."
-  };
-  if (confirms[act] && !window.confirm(confirms[act])) return;
-  try {
-    await api(`/admin/shops/${id}/${act}`, "POST", {});
-    toast("Done");
-  } catch (e) {
-    toast(e.message === "network" ? "Cannot reach the server" : e.message);
-  }
-  renderAdmin();
-}
-
-async function adminBackup() {
-  try {
-    const r = await api("/admin/backup", "POST", {});
-    toast("Backup written: " + r.file);
-  } catch (e) {
-    toast(e.message === "network" ? "Cannot reach the server" : e.message);
-  }
-  renderAdmin();
-}
-
 /* ================= Account & security settings ================= */
 
 function twofaSettingsHTML() {
@@ -1089,7 +973,12 @@ function openSettings() {
     <div class="card">
       <h3>Two-factor authentication</h3>
       <div id="twofa-settings">${twofaSettingsHTML()}</div>
+    </div>
+    <div class="card">
+      <h3>Support</h3>
+      <div id="support-panel"><p class="empty-note">Loading…</p></div>
     </div>`);
+  loadSupportPanel();
 }
 
 async function resendVerification() {
@@ -1142,6 +1031,51 @@ async function disableTwofa() {
   toast("Two-factor authentication is off");
 }
 
+/* ================= Support tickets ================= */
+
+function ticketStatusBadge(t) {
+  return t.status === "resolved" ? `<span class="badge">Resolved</span>` : `<span class="badge amber">Open</span>`;
+}
+
+async function loadSupportPanel() {
+  const panel = document.getElementById("support-panel");
+  let tickets = [];
+  try {
+    tickets = (await api("/support")).tickets;
+  } catch (e) {
+    if (panel) panel.innerHTML = `<p class="empty-note">${esc(e.message === "network" ? "Cannot reach the server" : e.message)}</p>`;
+    return;
+  }
+  if (!panel) return;
+  const list = tickets.map(t => `
+    <div class="list-item">
+      <div class="li-main">
+        <div class="li-title">${esc(t.subject)} ${ticketStatusBadge(t)}</div>
+        <div class="li-sub">${fmtDateTime(t.created_at)}</div>
+        <div class="small" style="margin-top:4px">${esc(t.message)}</div>
+        ${t.admin_reply ? `<div class="small" style="margin-top:6px"><strong>Reply:</strong> ${esc(t.admin_reply)}</div>` : ""}
+      </div>
+    </div>`).join("");
+  panel.innerHTML = `
+    <p class="small muted">Have a problem or question? Send us a message.</p>
+    <div class="field"><label>Subject</label><input id="tk-subject" maxlength="140" placeholder="e.g. Can't record a sale"></div>
+    <div class="field"><label>Message</label><textarea id="tk-message" rows="3" maxlength="4000" placeholder="Describe what happened…"></textarea></div>
+    <button class="btn small" data-action="submit-ticket">Send to support</button>
+    ${tickets.length ? `<div class="section-gap"></div><h4 class="small muted" style="margin:10px 0 4px">Your messages</h4>${list}` : ""}`;
+}
+
+async function submitTicket() {
+  const subject = document.getElementById("tk-subject").value.trim();
+  const message = document.getElementById("tk-message").value.trim();
+  if (!subject) { toast("Enter a subject"); return; }
+  if (!message) { toast("Enter a message"); return; }
+  try {
+    await api("/support", "POST", { subject, message });
+  } catch (e) { toast(e.message); return; }
+  toast("Sent — we'll get back to you");
+  loadSupportPanel();
+}
+
 /* ================= Auth flow ================= */
 
 const AUTH_FORMS = ["login", "register", "forgot", "reset", "twofa"];
@@ -1169,8 +1103,34 @@ function showAuthScreen(msg, form) {
   authError(msg);
 }
 
-async function onSignedIn(user) {
+function showMaintenanceBanner(platform) {
+  const el = document.getElementById("maintenance-banner");
+  if (platform && platform.maintenanceMode) {
+    el.textContent = "🛠️ " + platform.maintenanceMessage;
+    el.classList.remove("hidden");
+  } else {
+    el.classList.add("hidden");
+  }
+}
+
+function revealApp(user, platform) {
+  document.body.classList.remove("unauthed");
+  document.getElementById("auth-screen").classList.add("hidden");
+  document.getElementById("header-shop").textContent = user.shopName;
+  showMaintenanceBanner(platform);
+  authError("");
+}
+
+async function onSignedIn(user, platform) {
   currentUser = user;
+
+  // Platform admins have their own console at /admin — this app is for
+  // shops only, so an admin account is sent there instead.
+  if (user.isAdmin) {
+    location.href = "/admin";
+    return;
+  }
+
   cacheKey = STORE_KEY + ".u" + user.id;
   let r;
   try {
@@ -1190,11 +1150,7 @@ async function onSignedIn(user) {
     db = existing || emptyData();
     saveDB();
   }
-  document.body.classList.remove("unauthed");
-  document.getElementById("auth-screen").classList.add("hidden");
-  document.getElementById("header-shop").textContent = user.shopName;
-  document.getElementById("nav-admin").classList.toggle("hidden", !user.isAdmin);
-  authError("");
+  revealApp(user, platform);
   showView("dashboard");
 }
 
@@ -1213,7 +1169,7 @@ async function doLogin(e) {
       document.getElementById("twofa-code").focus();
       return;
     }
-    await onSignedIn(r.user);
+    await onSignedIn(r.user, r.platform);
   } catch (err) {
     authError(err.message === "network" ? "Cannot reach the server. Are you online?" : err.message);
   }
@@ -1228,7 +1184,7 @@ async function doTwofa(e) {
       code: document.getElementById("twofa-code").value
     });
     pendingTwofa = null;
-    await onSignedIn(r.user);
+    await onSignedIn(r.user, r.platform);
   } catch (err) {
     if (err.payload && err.payload.pending) pendingTwofa = err.payload.pending;
     authError(err.message === "network" ? "Cannot reach the server. Are you online?" : err.message);
@@ -1245,7 +1201,7 @@ async function doRegister(e) {
       password: document.getElementById("reg-password").value
     });
     toast("Account created — we've sent you a verification email");
-    await onSignedIn(r.user);
+    await onSignedIn(r.user, r.platform);
   } catch (err) {
     authError(err.message === "network" ? "Cannot reach the server. Are you online?" : err.message);
   }
@@ -1301,7 +1257,7 @@ async function boot() {
 
   try {
     const me = await api("/me");
-    await onSignedIn(me.user);
+    await onSignedIn(me.user, me.platform);
     if (verify === "ok") toast("✅ Email verified — thank you!");
     if (verify === "invalid") toast("That verification link is invalid or expired");
   } catch (e) {
@@ -1340,8 +1296,7 @@ const ACTIONS = {
   "start-2fa": () => startTwofaSetup(),
   "confirm-2fa": () => confirmTwofa(),
   "disable-2fa": () => disableTwofa(),
-  "admin-act": el => adminAction(el.dataset.arg, el.dataset.arg2),
-  "admin-backup": () => adminBackup()
+  "submit-ticket": () => submitTicket()
 };
 
 document.addEventListener("click", (e) => {

@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>ShopTrack — Platform Admin</title>
+<meta name="theme-color" content="#1d3557">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="admin.css">
+</head>
+<body class="unauthed">
+
+<div id="auth-screen" class="auth-screen admin-auth">
+  <div class="auth-card">
+    <div class="auth-logo">🛡️ ShopTrack Admin</div>
+    <p class="auth-tag">Platform administration console</p>
+    <div id="auth-error" class="auth-error hidden"></div>
+
+    <form id="login-form" autocomplete="on">
+      <div class="field"><label for="login-email">Admin email</label>
+        <input id="login-email" type="email" autocomplete="email" required></div>
+      <div class="field"><label for="login-password">Password</label>
+        <input id="login-password" type="password" autocomplete="current-password" required></div>
+      <button class="btn block admin-btn" type="submit">Sign in</button>
+    </form>
+
+    <form id="twofa-form" class="hidden">
+      <p class="auth-note">Enter the 6-digit code from your authenticator app, or a recovery code.</p>
+      <div class="field"><label for="twofa-code">Code</label>
+        <input id="twofa-code" inputmode="numeric" autocomplete="one-time-code" maxlength="20" required></div>
+      <button class="btn block admin-btn" type="submit">Verify</button>
+    </form>
+
+    <p class="auth-switch"><a href="/">← Go to the shop app</a></p>
+  </div>
+</div>
+
+<header class="app-header admin-header">
+  <div class="header-inner">
+    <span class="brand">🛡️ ShopTrack Admin</span>
+    <span class="header-right">
+      <span id="header-admin"></span>
+      <button id="logout-btn" class="logout-btn" title="Sign out">Sign out</button>
+    </span>
+  </div>
+</header>
+
+<main id="main">
+  <nav class="seg admin-tabs" id="admin-tabs">
+    <button data-tab="overview" class="active">Overview</button>
+    <button data-tab="shops">Shops</button>
+    <button data-tab="analytics">Analytics</button>
+    <button data-tab="security">Security</button>
+    <button data-tab="config">Configuration</button>
+    <button data-tab="support">Support</button>
+    <button data-tab="audit">Audit log</button>
+    <button data-tab="backups">Backups</button>
+    <button data-tab="system">System</button>
+  </nav>
+  <section id="tab-content"></section>
+</main>
+
+<div id="modal-root" class="modal-root hidden">
+  <div class="modal-backdrop"></div>
+  <div class="modal-sheet" id="modal-sheet"></div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="admin.js"></script>
+</body>
+</html>
